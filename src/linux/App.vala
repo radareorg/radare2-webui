@@ -40,6 +40,8 @@ class BrowserTab : Gtk.Box {
         session.stop ();
     }
     public void reload () { web.reload (); }
+    public void change_zoom (double factor) { web.set_zoom_level ((web.get_zoom_level () * factor).clamp (0.25, 5.0)); }
+    public void reset_zoom () { web.set_zoom_level (1.0); }
     public void change_url (Gtk.Window parent) {
         var dialog = new Gtk.Dialog.with_buttons ("Open URL", parent, Gtk.DialogFlags.MODAL,
             "Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.ACCEPT);
@@ -169,6 +171,18 @@ class App : Gtk.Application {
         reload_action.activate.connect (() => selected ()?.reload ());
         add_action (reload_action);
         set_accels_for_action ("app.reload", { "<Primary>r", "F5" });
+        var zoom_in_action = new SimpleAction ("zoom-in", null);
+        zoom_in_action.activate.connect (() => selected ()?.change_zoom (1.1));
+        add_action (zoom_in_action);
+        set_accels_for_action ("app.zoom-in", { "<Primary>plus", "<Primary>equal", "<Primary>KP_Add" });
+        var zoom_out_action = new SimpleAction ("zoom-out", null);
+        zoom_out_action.activate.connect (() => selected ()?.change_zoom (1.0 / 1.1));
+        add_action (zoom_out_action);
+        set_accels_for_action ("app.zoom-out", { "<Primary>minus", "<Primary>KP_Subtract" });
+        var reset_zoom_action = new SimpleAction ("reset-zoom", null);
+        reset_zoom_action.activate.connect (() => selected ()?.reset_zoom ());
+        add_action (reset_zoom_action);
+        set_accels_for_action ("app.reset-zoom", { "<Primary>0", "<Primary>KP_0" });
         var fullscreen_action = new SimpleAction ("fullscreen", null);
         fullscreen_action.activate.connect (() => (active_window as BrowserWindow)?.toggle_fullscreen ());
         add_action (fullscreen_action);
@@ -195,6 +209,9 @@ class App : Gtk.Application {
         view_menu.append ("Reload", "app.reload");
         view_menu.append ("Open URL…", "app.url");
         view_menu.append ("Toggle Full Screen", "app.fullscreen");
+        view_menu.append ("Zoom In", "app.zoom-in");
+        view_menu.append ("Zoom Out", "app.zoom-out");
+        view_menu.append ("Actual Size", "app.reset-zoom");
         var ui_menu = new Menu ();
         ui_menu.append ("Tiles", "app.ui::t"); ui_menu.append ("Material", "app.ui::m");
         ui_menu.append ("Panels", "app.ui::p"); ui_menu.append ("Enyo", "app.ui::enyo");

@@ -4,6 +4,21 @@ import WebKit
 final class FileDropWebView: WKWebView {
     var onFileDrop: ((URL) -> Void)?
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              event.modifierFlags.intersection([.command, .control, .option]) == [.command] else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let action: Selector
+        switch event.charactersIgnoringModifiers {
+        case "+", "=": action = #selector(AppDelegate.zoomIn)
+        case "-": action = #selector(AppDelegate.zoomOut)
+        case "0": action = #selector(AppDelegate.resetZoom)
+        default: return super.performKeyEquivalent(with: event)
+        }
+        return NSApp.sendAction(action, to: nil, from: self)
+    }
+
     private func fileURL(from sender: NSDraggingInfo) -> URL? {
         (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]) as? [URL])?.first
@@ -71,6 +86,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, WKNavigationDel
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     func reloadPage() { web.reload() }
+    func changeZoom(_ factor: Double) { web.pageZoom = min(5, max(0.25, web.pageZoom * factor)) }
+    func resetZoom() { web.pageZoom = 1 }
     func changeURL() {
         let alert = NSAlert()
         alert.messageText = "Open URL"
@@ -181,6 +198,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.addItem(withTitle: "Reload", action: #selector(reloadPage), keyEquivalent: "r")
         viewMenu.addItem(withTitle: "Open URL…", action: #selector(changeURL), keyEquivalent: "l")
         viewMenu.addItem(withTitle: "Toggle Full Screen", action: #selector(toggleFullScreen), keyEquivalent: "f")
+        viewMenu.addItem(withTitle: "Zoom In", action: #selector(zoomIn), keyEquivalent: "+")
+        let zoomInAlternate = viewMenu.addItem(withTitle: "Zoom In", action: #selector(zoomIn), keyEquivalent: "=")
+        zoomInAlternate.isHidden = true
+        zoomInAlternate.allowsKeyEquivalentWhenHidden = true
+        viewMenu.addItem(withTitle: "Zoom Out", action: #selector(zoomOut), keyEquivalent: "-")
+        viewMenu.addItem(withTitle: "Actual Size", action: #selector(resetZoom), keyEquivalent: "0")
         let uiMenu = NSMenu(title: "Web UI")
         for (label, ui) in [("Tiles", "t"), ("Material", "m"), ("Panels", "p"), ("Enyo", "enyo")] {
             let item = uiMenu.addItem(withTitle: label, action: #selector(changeUI(_:)), keyEquivalent: "")
@@ -253,6 +276,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windows.first { $0.window === NSApp.keyWindow } ?? windows.last
     }
     @objc func reloadPage() { selected?.reloadPage() }
+    @objc func zoomIn() { selected?.changeZoom(1.1) }
+    @objc func zoomOut() { selected?.changeZoom(1 / 1.1) }
+    @objc func resetZoom() { selected?.resetZoom() }
     @objc func toggleFullScreen() {
         guard let window = selected?.window, window.attachedSheet == nil else { return }
         window.toggleFullScreen(nil)

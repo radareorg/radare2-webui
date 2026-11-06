@@ -21,6 +21,7 @@ constexpr UINT OpenButton = 1001, ReloadButton = 1002, CloseButton = 1003, TabCo
 constexpr UINT UrlCommand = 1010, ExitCommand = 1011, UiFirst = 1020, ThemeFirst = 1030;
 constexpr UINT NewWindowCommand = 1040, OpenTabCommand = 1041, SelectTabFirst = 1050;
 constexpr UINT FullscreenCommand = 1060;
+constexpr UINT ZoomInCommand = 1070, ZoomOutCommand = 1071, ResetZoomCommand = 1072;
 constexpr UINT FileDropMessage = WM_APP + 1;
 
 static UINT shortcutCommand(UINT key) {
@@ -36,6 +37,9 @@ static UINT shortcutCommand(UINT key) {
     case 'L': return UrlCommand;
     case 'Q': return ExitCommand;
     case 'F': return FullscreenCommand;
+    case VK_OEM_PLUS: case VK_ADD: return ZoomInCommand;
+    case VK_OEM_MINUS: case VK_SUBTRACT: return ZoomOutCommand;
+    case '0': case VK_NUMPAD0: return ResetZoomCommand;
     default: return 0;
     }
 }
@@ -486,6 +490,9 @@ public:
         viewMenu.AppendMenu(MF_STRING, ReloadButton, L"&Reload\tF5");
         viewMenu.AppendMenu(MF_STRING, UrlCommand, L"Open &URL…\tCtrl+L");
         viewMenu.AppendMenu(MF_STRING, FullscreenCommand, L"Toggle &Full Screen\tCtrl+F");
+        viewMenu.AppendMenu(MF_STRING, ZoomInCommand, L"Zoom &In\tCtrl++");
+        viewMenu.AppendMenu(MF_STRING, ZoomOutCommand, L"Zoom &Out\tCtrl+-");
+        viewMenu.AppendMenu(MF_STRING, ResetZoomCommand, L"&Actual Size\tCtrl+0");
         const wchar_t *uis[] = {L"Tiles", L"Material", L"Panels", L"Enyo"};
         for (UINT i = 0; i < 4; ++i) uiMenu.AppendMenu(MF_STRING, UiFirst + i, uis[i]);
         const wchar_t *themes[] = {L"Web UI Default", L"Light", L"Dark"};
@@ -624,6 +631,17 @@ public:
         int index = tabs.GetCurSel();
         if (index >= 0 && pages[index].state->web) pages[index].state->web->Reload();
     }
+    afx_msg void OnZoom(UINT id) {
+        int index = tabs.GetCurSel();
+        if (index < 0 || !pages[index].state->controller) return;
+        auto controller = pages[index].state->controller;
+        double zoom = 1.0;
+        if (FAILED(controller->get_ZoomFactor(&zoom))) return;
+        if (id == ZoomInCommand) zoom *= 1.1;
+        else if (id == ZoomOutCommand) zoom /= 1.1;
+        else zoom = 1.0;
+        controller->put_ZoomFactor(std::clamp(zoom, 0.25, 5.0));
+    }
     afx_msg void OnTabChanged(NMHDR *, LRESULT *result) { activate(tabs.GetCurSel()); *result = 0; }
     afx_msg void OnSize(UINT type, int width, int height) {
         CFrameWnd::OnSize(type, width, height);
@@ -678,6 +696,7 @@ BEGIN_MESSAGE_MAP(BrowserWindow, CFrameWnd)
     ON_COMMAND(UrlCommand, &BrowserWindow::OnURL)
     ON_COMMAND(ExitCommand, &BrowserWindow::OnExit)
     ON_COMMAND(FullscreenCommand, &BrowserWindow::OnFullscreen)
+    ON_COMMAND_RANGE(ZoomInCommand, ResetZoomCommand, &BrowserWindow::OnZoom)
     ON_COMMAND_RANGE(UiFirst, UiFirst + 3, &BrowserWindow::OnUI)
     ON_COMMAND_RANGE(ThemeFirst, ThemeFirst + 2, &BrowserWindow::OnTheme)
     ON_NOTIFY(TCN_SELCHANGE, TabControl, &BrowserWindow::OnTabChanged)

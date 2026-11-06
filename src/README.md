@@ -12,8 +12,9 @@ The content area contains the web UI, with native tabs and menus. On all platfor
 File → New Window creates an untitled r2 session, Open opens binaries in separate
 windows, and Open in New Tab adds them to the active window.
 View contains Reload, Open URL, Web UI selection
-(Tiles, Material, Panels, Enyo), and default/light/dark themes. Theme colors apply
-to Tiles; other frontends retain their own styling and receive `color-scheme`.
+(Tiles, Material, Panels, Enyo), zoom controls, and default/light/dark themes.
+Theme colors apply to Tiles; other frontends retain their own styling and receive
+`color-scheme`.
 URL changes stay on the selected tab's local r2 server.
 Dropping a local file into the window opens the native file picker at that
 file's location. Confirming the picker opens the selected binaries in new tabs.
@@ -26,9 +27,14 @@ file's location. Confirming the picker opens the selected binaries in new tabs.
 | Close selected tab | Cmd+W | Ctrl+W |
 | Select tab by position | Cmd+1 … Cmd+9 | Ctrl+1 … Ctrl+9 |
 | Reload | Cmd+R | Ctrl+R / F5 |
+| Zoom in (whole webview) | Cmd++ / Cmd+= | Ctrl++ / Ctrl+= |
+| Zoom out | Cmd+- | Ctrl+- |
+| Reset zoom to 100% | Cmd+0 | Ctrl+0 |
 | Toggle full screen | Cmd+F | Ctrl+F |
 | Open URL dialog | Cmd+L | Ctrl+L |
 | Quit all windows | Cmd+Q | Ctrl+Q |
+
+Zoom applies to the selected tab, ranges from 25% to 500%, and survives reloads.
 
 Build and install on macOS or Linux from this directory:
 
