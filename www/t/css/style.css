@@ -91,3 +91,15 @@ a[data-a]:hover, a[data-symbol]:hover { text-decoration: underline; }
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: #333; border-radius: 3px; }
 ::-webkit-scrollbar-corner, ::-webkit-scrollbar-track { background: transparent; }
+#ctx[hidden] { display: none; }
+.ctxmenu { position: fixed; z-index: 11; min-width: 200px; max-height: calc(100vh - 8px); overflow: auto; padding: 3px 0; background: #000; border: 1px solid var(--acc); border-radius: 4px; box-shadow: 0 6px 24px #000c; user-select: none; }
+.ctxmenu > div { display: flex; gap: 6px; padding: 2px 10px 2px 4px; white-space: nowrap; }
+.ctxmenu > div[data-i] { cursor: pointer; }
+.ctxmenu > div.open { background: var(--sel); }
+.ctxmenu > div.c { background: var(--acc); color: #000; }
+.ctxmenu > div.c .detail { color: #313131; }
+.ctxmenu > div.head { padding-left: 10px; color: var(--acc); }
+.ctxmenu .chk { width: 1em; text-align: center; }
+.ctxmenu .detail { flex: 1; text-align: right; }
+.ctxmenu hr { margin: 3px 0; border: 0; border-top: 1px solid var(--bd); }
+.pane pre div.ctx { outline: 1px dashed var(--acc); outline-offset: -1px; }

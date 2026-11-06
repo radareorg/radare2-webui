@@ -49,6 +49,8 @@ const HELP = `r2 tiles — dwm for radare2
  Wheel / trackpad over disassembly or hex seeks by rows; other panes scroll.
  Shift+wheel scrolls horizontally. Filtered panes scroll their matching lines.
  Drag bytes to select; shift-click extends; copy copies hex; escape clears.
+ Right-click a frame for actions at that line or byte: analysis, comments,
+ writes (asm, string, hex) and asm/hex options. Shift+right-click: native menu.
  Click the layout symbol to cycle modes. Drag pane separators to resize.`;
 
 const S = { tag: 1, lay: 'tile', mfact: 0.55, nmaster: 1, gcols: [], grows: [], splits: {}, hist: [], panes: [] };
@@ -383,6 +385,7 @@ function newPane (cmd, focus = true, addr = (cur && cur.addr) || seek, weight = 
   p.pre.addEventListener('wheel', (e) => wheel(p, e), { passive: false });
   p.pre.addEventListener('pointerdown', (e) => selectBytes(p, e));
   p.pre.addEventListener('lostpointercapture', endByteDrag);
+  if (window.ResizeObserver) (p.observer = new window.ResizeObserver(() => resized(p))).observe(p.pre);
   p.el.onmousedown = (e) => {
     setFocus(p);
     if (p.selection && !e.target.closest('[data-byte]')) { p.selection = null; paintSelection(p); }
@@ -399,6 +402,14 @@ function newPane (cmd, focus = true, addr = (cur && cur.addr) || seek, weight = 
   arrange();
   if (focus) refresh(p);
   return p;
+}
+
+/* Any size change (zoom, layout, splitter, window, the end of the CSS
+ * transition) changes $R, so reload once the frame settles at a new height. */
+function resized (p) {
+  if (!panes.includes(p) || p.tag !== S.tag || !p.pre.clientHeight || pageRows(p) === p.rows) return;
+  clearTimeout(p.resizeTimer);
+  p.resizeTimer = setTimeout(() => { if (panes.includes(p) && pageRows(p) !== p.rows) refresh(p); }, 80);
 }
 
 function setAddress (p, addr, broadcast = true) {
@@ -467,6 +478,8 @@ function closePane (p = cur) {
   if (byteDrag && byteDrag.p === p) endByteDrag({ pointerId: byteDrag.pointer });
   const v = vis();
   const next = v[v.indexOf(p) + 1] || v[v.indexOf(p) - 1];
+  if (p.observer) p.observer.disconnect();
+  clearTimeout(p.resizeTimer);
   p.el.remove();
   panes.splice(panes.indexOf(p), 1);
   setFocus(next);
@@ -674,6 +687,7 @@ async function refresh (p) {
   const id = p.request = (p.request || 0) + 1;
   const command = p.cmd;
   const addr = p.addr;
+  if (p.pre.clientHeight) p.rows = pageRows(p);
   if (p.cmd && p.cmd !== 'console') {
     p.el.classList.add('busy');
     try {
@@ -741,11 +755,6 @@ async function reload () {
   await Promise.all(vis().map(refresh));
 }
 
-async function cmd (c, all = true) {
-  await r2At(cur, c);
-  if (all) await refreshAll();
-}
-
 function bar () {
   const used = new Set(panes.map((p) => p.tag));
   $('tags').innerHTML = [1, 2, 3, 4, 5, 6, 7, 8, 9].filter((t) => t <= 4 || used.has(t) || t === S.tag)
@@ -811,9 +820,6 @@ function bindControls () {
   $('hint').onclick = () => showHelp();
   $('helpclose').onclick = () => showHelp(false);
   $('newpane').onclick = openPane;
-  $('analyzefunction').onclick = () => functionAction('af');
-  $('unanalyzefunction').onclick = () => functionAction('af-');
-  $('commentbutton').onclick = editComment;
   $('projectsbutton').onclick = uiTools.openProjects;
   $('openfilebutton').onclick = uiTools.openFileDialog;
   $('notesbutton').onclick = uiTools.openNotes;
@@ -885,8 +891,8 @@ const firstAddr = (h) => (h.match(/data-a="(0x[0-9a-f]+)"/) || [])[1];
 const quote = (s) => '"' + s.replace(/"/g, '') + '"';
 const jsonList = async (c, fn) => { try { return JSON.parse(await r2At(cur, c)).map(fn); } catch (e) { return []; } };
 
-async function functionAction (command) {
-  const target = { addr: cur ? cur.addr : seek };
+async function functionAction (command, addr = cur ? cur.addr : seek) {
+  const target = { addr };
   try {
     const out = strip(await r2At(target, command)).trim();
     if (out) toast(out);
@@ -894,8 +900,8 @@ async function functionAction (command) {
   } catch (e) { toast(e.message); }
 }
 
-async function editComment () {
-  const target = { addr: cur ? cur.addr : seek };
+async function editComment (addr = cur ? cur.addr : seek) {
+  const target = { addr };
   try {
     const current = (await r2At(target, 'CC.')).replace(/\r?\n$/, '');
     menu('Comment at ' + target.addr, [], async (value) => {
@@ -905,6 +911,15 @@ async function editComment () {
       } catch (e) { toast(e.message); }
     }, { raw: true, value: current, hint: 'Edit and press Enter to save. Clear the text and press Enter to delete.' });
   } catch (e) { toast(e.message); }
+}
+
+function xrefsMenu (p, addr = p ? p.addr : seek) {
+  menu('xrefs to ' + addr, jsonList('axtj @ ' + addr, (x) => `${norm(String(x.from))}  ${x.type}  ${x.fcn_name || ''}  ${x.opcode || ''}`),
+    (v) => seekPane(p, v.split(' ')[0]));
+}
+
+function renameFunction (addr = cur ? cur.addr : seek) {
+  menu('rename function at ' + addr, [], (v) => functionAction('afn ' + v.replace(/[^\w.]/g, '_'), addr), { raw: true });
 }
 
 async function evalMenu (query = '', values) {
@@ -1150,12 +1165,9 @@ function paneKey (k) {
         menu('filter', [], live, { raw: true, value: old, live, cancel: () => live(old) });
       }
       break;
-    case 'x':
-      menu('xrefs to ' + (p ? p.addr : seek), jsonList('axtj', (x) => `${norm(String(x.from))}  ${x.type}  ${x.fcn_name || ''}  ${x.opcode || ''}`),
-        (v) => seekPane(p, v.split(' ')[0]));
-      break;
+    case 'x': xrefsMenu(p); break;
     case ';': editComment(); break;
-    case 'n': menu('rename function', [], (v) => cmd('afn ' + v.replace(/[^\w.]/g, '_')), { raw: true }); break;
+    case 'n': renameFunction(); break;
     case 'o': wmKey('KeyP'); break;
     case 'q': closePane(); break;
     case 'r': case 'R': refreshAll(); break;
@@ -1185,6 +1197,7 @@ document.addEventListener('keydown', (e) => {
     uiTools.finishMark(e.key);
     return;
   }
+  if (uiTools.contextKey(e)) return;
   if (help) { showHelp(); e.preventDefault(); return; }
   if (e.target && (e.target.closest('input, textarea, select, [contenteditable="true"]') || (e.target.closest('button') && (e.key === 'Enter' || e.key === ' ')))) return;
   const handled = e.altKey && !e.ctrlKey && !e.metaKey
@@ -1201,8 +1214,7 @@ window.onload = async () => {
     if ((a ? a.dataset.a : '') !== hover) { hover = a ? a.dataset.a : ''; hl(); }
   };
   $('tags').onclick = (e) => e.target.dataset.t && view(+e.target.dataset.t);
-  let rt;
-  window.onresize = () => { arrange(); clearTimeout(rt); rt = setTimeout(refreshAll, 200); };
+  window.onresize = arrange;
   await r2('e scr.html=false;e scr.utf8=true');
   const state = (await r2('?v $$;ij')).trim();
   const nl = state.indexOf('\n');

@@ -1,5 +1,5 @@
 'use strict';
-/* global $, S, PRESETS, motions, byteDrag, endByteDrag, panes, cur:writable, initializing:writable, lastSeek:writable, newPane, seek, setFocus, vis, arrange, r2, runConsole, resetFile, refreshAll, toast, save, strip, file, esc, request, refresh, selectionRange, r2At, address, seekPane, menu, uiTools */
+/* global $, S, PRESETS, PRINT, stepOf, firstAddr, quote, selectionText, functionAction, editComment, renameFunction, xrefsMenu, evalMenu, paneKey, cyclePrint, splitFrame, toggleTie, closePane, motions, byteDrag, endByteDrag, panes, cur:writable, initializing:writable, lastSeek:writable, newPane, seek, setFocus, vis, arrange, r2, runConsole, resetFile, refreshAll, toast, save, strip, file, esc, request, refresh, selectionRange, r2At, address, seekPane, menu, uiTools */
 
 /* Project metadata travels inside the binary project's flag/comment records. */
 let activeProject = '';
@@ -457,7 +457,273 @@ function editDecompilerOption (p) {
   }, { raw: true, value: String(previous), selectFrom: 0, hint: 'Enter saves the decompiler option · Esc cancels' });
 }
 
+/* Right-click menu: the common actions at the clicked line or byte first, the
+ * rest grouped in submenus. Shift+right-click (or any input) keeps the native
+ * browser menu. Option toggles keep the menu open so several can be flipped. */
+const ctx = { levels: [], row: null };
+const hexAddr = (n) => '0x' + n.toString(16);
+const paneKind = (p) => !p ? '' : p.cmd === 'console' ? 'console' : isDecompiler(p) ? 'code' : /^\s*(p[di]|agf)/.test(p.cmd) ? 'disasm' : /^\s*px/.test(p.cmd) ? 'hex' : 'list';
+const copyText = (s) => window.navigator.clipboard.writeText(s).then(() => toast('Copied ' + (s.length > 40 ? s.slice(0, 40) + '…' : s)), () => toast('Clipboard unavailable'));
+
+function contextTarget (p, e) {
+  const range = selectionRange(p);
+  const cell = e.target.closest('[data-byte]');
+  const link = e.target.closest('a[data-a]');
+  const row = e.target.closest('pre > div');
+  const t = { link: link && link.dataset.a, row };
+  if (cell && range && BigInt(cell.dataset.byte) >= range[0] && BigInt(cell.dataset.byte) <= range[1]) return { ...t, addr: hexAddr(range[0]), size: range[1] - range[0] + 1n };
+  if (cell) return { ...t, addr: cell.dataset.byte, byte: cell.dataset.hex };
+  const first = row && firstAddr(row.innerHTML);
+  return { ...t, addr: first || (paneKind(p) === 'list' || paneKind(p) === 'console' ? t.link : p.addr) };
+}
+
+function askWrite (label, hint, write, value = '') {
+  menu(label, [], (v) => { if (v) write(v); }, { raw: true, value, hint: hint + ' · Enter writes · Esc cancels' });
+}
+
+function writeHex (addr, value) {
+  const hex = value.replace(/0x|[^0-9a-f]/gi, '');
+  if (!hex || hex.length % 2) toast('Use an even number of hex digits');
+  else functionAction('wx ' + hex, addr);
+}
+
+const SEP = { sep: true };
+const submenu = (label, sub) => ({ label, sub });
+const toggle = (key, label) => ({ label, toggle: key, keep: true, run: () => r2('e!' + key).then(refreshAll) });
+const choice = (key, value, label) => ({ label, choice: [key, String(value)], keep: true, run: () => r2(`e ${key}=${value}`).then(refreshAll) });
+
+function frameItems (p) {
+  return [
+    { label: 'Change command…', key: 'c', run: () => paneKey('c') },
+    (stepOf(p.cmd) || PRINT.includes(p.cmd)) && { label: 'Next print mode', key: 'p', run: () => cyclePrint(p) },
+    { label: 'Filter lines…', key: '/', run: () => paneKey('/') },
+    SEP,
+    { label: 'Split right', key: '|', run: () => splitFrame('x') },
+    { label: 'Split down', key: '-', run: () => splitFrame('y') },
+    { label: 'Follow other frames\' seek', check: p.tied, run: () => toggleTie(p) },
+    SEP,
+    { label: 'All r2 options…', key: 'e', run: () => evalMenu() },
+    { label: 'Refresh', key: 'r', run: refreshAll },
+    { label: 'Close frame', key: 'q', run: () => closePane(p) }
+  ];
+}
+
+function contextItems (p, t, header) {
+  const kind = paneKind(p);
+  const a = t.addr;
+  if (header || !a) return frameItems(p);
+  const at = (cmd, label) => p.cmd !== cmd && { label, run: () => newPane(cmd, true, a) };
+  const flag = { label: 'Add flag…', run: () => menu('Flag name at ' + a, [], (v) => v && functionAction(`f ${v.replace(/[^\w.]/g, '_')} ${t.size || 1}`, a), { raw: true }) };
+  const copy = submenu('Copy', [
+    { label: 'Address', run: () => copyText(a) },
+    t.size ? { label: 'Selected bytes', key: 'copy', run: () => copyText(selectionText(p)) } : t.byte && { label: 'Byte value', run: () => copyText(t.byte) },
+    t.row && kind !== 'hex' && { label: kind === 'disasm' ? 'Instruction line' : 'Line', run: () => copyText(t.row.textContent.trim()) }
+  ]);
+  const patch = submenu('Patch', [
+    kind === 'disasm' && { label: 'Assemble…', run: async () => askWrite('Assemble at ' + a, 'Separate instructions with ;', (v) => functionAction(quote('wa ' + v), a), strip(await r2At({ addr: a }, 'pi 1')).trim()) },
+    kind === 'disasm' && { label: 'NOP instruction', run: () => functionAction('wao nop', a) },
+    kind === 'disasm' && SEP,
+    { label: 'Hex bytes…', run: () => askWrite('Hex bytes at ' + a, 'Example: 90 90 cc', (v) => writeHex(a, v), t.size ? selectionText(p) : t.byte || '') },
+    { label: 'String…', run: () => askWrite('String at ' + a, 'Writes UTF-8 bytes, no terminator', (v) => functionAction('w6d ' + encodeText(v), a)) },
+    { label: 'Wide string…', run: () => askWrite('Wide string at ' + a, 'Writes UTF-16LE', (v) => functionAction(quote('ww ' + v), a)) },
+    SEP,
+    t.size && t.size <= 65536n && { label: 'Fill selection…', run: () => askWrite(`Fill ${t.size} bytes at ${a}`, 'Hex pattern repeated over the selection', (v) => writeHex(a, v.replace(/[^0-9a-f]/gi, '').repeat(Number(t.size)).slice(0, Number(t.size) * 2))) },
+    t.size && { label: 'Zero selection', run: () => functionAction('w0 ' + t.size, a) },
+    kind === 'hex' && { label: 'Yank', key: 'y', run: () => yankBytes(p) },
+    kind === 'hex' && { label: 'Paste yank', key: 'Y', run: () => pasteBytes(p) },
+    SEP,
+    toggle('io.cache', 'Keep patches in memory (io.cache)')
+  ]);
+  const analysis = submenu('Analysis', [
+    { label: 'Analyze function', run: () => functionAction('af', a) },
+    { label: 'Remove function', run: () => functionAction('af-', a) },
+    flag
+  ]);
+  const open = { label: 'Open at ' + a, sub: [at('pd $R', 'Disassembly'), at('px $R*16', 'Hex dump'), at('agf', 'Function graph'), at('pdco', 'Decompiler')] };
+  const frame = { label: 'Frame', sub: frameItems(p) };
+  const follow = t.link && t.link !== a && { label: 'Go to ' + t.link, run: () => seekPane(p, t.link) };
+  const comment = { label: 'Comment…', key: ';', run: () => editComment(a) };
+  const rename = { label: 'Rename function…', key: 'n', run: () => renameFunction(a) };
+  const xrefs = { label: 'Xrefs to here', key: 'x', run: () => xrefsMenu(p, a) };
+  const head = { header: t.size ? `${a} · ${t.size} bytes` : a };
+  if (kind === 'disasm') {
+    return [head, follow, comment, rename, xrefs, SEP, copy, patch, analysis, open, SEP,
+      submenu('Display', [
+        toggle('asm.pseudo', 'Pseudo code syntax'), toggle('asm.emu', 'Emulated values'), toggle('asm.describe', 'Describe opcodes'),
+        toggle('asm.comments', 'Comments'), toggle('asm.xrefs', 'Xrefs'), toggle('asm.lines', 'Jump arrows'),
+        SEP, choice('asm.syntax', 'intel', 'Intel syntax'), choice('asm.syntax', 'att', 'AT&T syntax'),
+        SEP, { label: 'More asm options…', run: () => evalMenu('asm.') }
+      ]), frame];
+  }
+  if (kind === 'hex') {
+    return [head, follow, comment, flag, SEP, copy, patch, open, SEP,
+      submenu('Display', [
+        choice('hex.cols', 8, '8 columns'), choice('hex.cols', 16, '16 columns'), choice('hex.cols', 32, '32 columns'),
+        SEP, toggle('hex.pairs', 'Group bytes in pairs'), toggle('hex.header', 'Column header'), toggle('cfg.bigendian', 'Big endian words'),
+        SEP, { label: 'More hex options…', run: () => evalMenu('hex.') }
+      ]), frame];
+  }
+  return [head, follow, kind === 'list' && at('pd $R', 'Disassemble here'), comment, rename, xrefs, SEP, copy, analysis, open, SEP, frame];
+}
+
+/* Visible rows of a level: known eval keys, without dangling separators. */
+function visibleRows (items) {
+  const rows = items.map((it, i) => [it, i]).filter(([it]) => it && !it.hidden && !(it.sub && !visibleRows(it.sub).some(([s]) => !s.sep)));
+  return rows.filter(([it], j) => !(it.sep && (j === 0 || j === rows.length - 1 || rows[j + 1][0].sep || rows[j - 1][0].sep)));
+}
+const actionRows = (level) => visibleRows(level.items).filter(([it]) => it.run || it.sub).map(([, i]) => i);
+
+function applyValues (items, values) {
+  for (const it of items) {
+    if (!it) continue;
+    if (it.sub) applyValues(it.sub, values);
+    const key = it.toggle || (it.choice && it.choice[0]);
+    if (!key) continue;
+    it.hidden = !Object.hasOwn(values, key);
+    it.check = it.toggle ? values[key] === true || values[key] === 'true' : String(values[key]) === it.choice[1];
+  }
+}
+
+function drawLevel (l) {
+  const level = ctx.levels[l];
+  level.el.innerHTML = visibleRows(level.items).map(([it, i]) => {
+    if (it.sep) return '<hr>';
+    if (it.header) return `<div class="head">${esc(it.header)}</div>`;
+    return `<div role="menuitem" data-i="${i}"${it.sub ? ' aria-haspopup="true"' : ''}><span class="chk">${it.check ? '✓' : ''}</span><span>${esc(it.label)}</span><span class="detail">${it.sub ? '▸' : esc(it.key || '')}</span></div>`;
+  }).join('');
+  markLevel(l);
+}
+
+/* Highlight without rebuilding rows, so a click never loses its target. */
+function markLevel (l) {
+  const level = ctx.levels[l];
+  const next = ctx.levels[l + 1];
+  level.el.querySelectorAll('[data-i]').forEach((row) => {
+    row.classList.toggle('c', +row.dataset.i === level.sel);
+    row.classList.toggle('open', !!next && next.parent === +row.dataset.i);
+  });
+}
+
+function placeLevel (el, x, y, flipX) {
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  el.style.left = Math.max(0, x + w > window.innerWidth - 4 ? flipX - w : x) + 'px';
+  el.style.top = Math.max(0, Math.min(y, window.innerHeight - h - 4)) + 'px';
+}
+
+function openLevel (items, parent, select) {
+  const el = document.createElement('div');
+  el.className = 'ctxmenu';
+  el.dataset.l = ctx.levels.length;
+  const level = { items, sel: -1, el, parent };
+  ctx.levels.push(level);
+  if (select) level.sel = actionRows(level)[0];
+  $('ctx').appendChild(el);
+  drawLevel(ctx.levels.length - 1);
+  return el;
+}
+
+function closeLevels (n) {
+  while (ctx.levels.length > n) ctx.levels.pop().el.remove();
+}
+
+function openSub (l, i, select) {
+  const level = ctx.levels[l];
+  if (ctx.levels[l + 1] && ctx.levels[l + 1].parent === i) return;
+  closeLevels(l + 1);
+  const row = level.el.querySelector(`[data-i="${i}"]`);
+  const el = openLevel(level.items[i].sub, i, select);
+  markLevel(l);
+  const r = row.getBoundingClientRect();
+  const m = level.el.getBoundingClientRect();
+  placeLevel(el, m.right - 2, r.top - 4, m.left + 2);
+}
+
+function closeContext () {
+  if ($('ctx').hidden) return;
+  $('ctx').hidden = true;
+  closeLevels(0);
+  if (ctx.row) ctx.row.classList.remove('ctx');
+  ctx.row = null;
+}
+
+function refreshValues () {
+  const root = ctx.levels[0];
+  return r2('ej').then((out) => {
+    if (!root || ctx.levels[0] !== root) return;
+    applyValues(root.items, JSON.parse(out));
+    ctx.levels.forEach((_, l) => drawLevel(l));
+  }).catch(() => {});
+}
+
+function openContextMenu (e) {
+  const el = e.target.closest && e.target.closest('#wm .pane');
+  const p = el && panes.find((q) => q.el === el);
+  if (!p || e.shiftKey || e.target.closest('input, select, textarea')) return;
+  e.preventDefault();
+  closeContext();
+  setFocus(p);
+  const t = contextTarget(p, e);
+  ctx.row = t.row;
+  if (ctx.row) ctx.row.classList.add('ctx');
+  $('ctx').hidden = false;
+  const root = openLevel(contextItems(p, t, !!e.target.closest('header, .decompiler')), -1, false);
+  placeLevel(root, e.clientX, e.clientY, e.clientX);
+  refreshValues();
+}
+
+function activate (l, i) {
+  const it = ctx.levels[l].items[i];
+  if (!it) return;
+  if (it.sub) { openSub(l, i, true); return; }
+  if (!it.run) return;
+  if (!it.keep) closeContext();
+  Promise.resolve().then(it.run).then(() => it.keep && refreshValues()).catch((e) => toast(e.message));
+}
+
+function contextKey (e) {
+  if ($('ctx').hidden) return false;
+  e.preventDefault();
+  const l = ctx.levels.length - 1;
+  const level = ctx.levels[l];
+  const actions = actionRows(level);
+  const at = actions.indexOf(level.sel);
+  const it = level.items[level.sel];
+  if (e.key === 'Escape' || (e.key === 'ArrowLeft' && l > 0)) {
+    if (l > 0) { closeLevels(l); markLevel(l - 1); } else closeContext();
+  } else if (e.key === 'Enter' || e.key === ' ' || (e.key === 'ArrowRight' && it && it.sub)) {
+    activate(l, level.sel);
+  } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Tab') {
+    const d = e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey) ? -1 : 1;
+    level.sel = actions[(at < 0 && d < 0 ? actions.length - 1 : at + d + actions.length) % actions.length];
+    markLevel(l);
+  }
+  return true;
+}
+
+function contextRow (e) {
+  const row = e.target.closest('[data-i]');
+  return row ? [+row.closest('.ctxmenu').dataset.l, +row.dataset.i] : null;
+}
+
+document.addEventListener('contextmenu', openContextMenu);
+document.addEventListener('mousedown', (e) => { if (!e.target.closest || !e.target.closest('#ctx')) closeContext(); }, true);
+document.addEventListener('wheel', (e) => { if (!e.target.closest || !e.target.closest('#ctx')) closeContext(); }, true);
+$('ctx').onmousedown = (e) => e.preventDefault();
+$('ctx').onmouseup = (e) => { const r = e.button === 0 && contextRow(e); if (r) activate(...r); };
+$('ctx').onmouseover = (e) => {
+  const r = contextRow(e);
+  if (!r) return;
+  const [l, i] = r;
+  const level = ctx.levels[l];
+  if (level.sel === i && (ctx.levels.length === l + 1 || ctx.levels[l + 1].parent === i)) return;
+  level.sel = i;
+  if (level.items[i].sub) openSub(l, i, false);
+  else { closeLevels(l + 1); markLevel(l); }
+};
+
 Object.assign(uiTools, {
+  contextKey,
   openFileDialog,
   openProjects,
   openNotes,
