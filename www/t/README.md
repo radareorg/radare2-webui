@@ -71,6 +71,57 @@ preserves the existing files.
 and provides install, uninstall and database-update actions with command output
 and failures. Newly installed native plugins may require restarting r2.
 
+**[r2ai]** appears when the native r2ai plugin is loaded. It opens a tiled chat
+frame; click it again or use **+ Chat frame** for another frame. Each frame has
+tabs for all conversations and keeps its own selected tab. **+ Conversation**
+or `/new name` starts a conversation; `/chat id` (or its name) switches tabs.
+Several conversations can run in parallel using r2ai's background task queue.
+Each follow-up includes only that conversation's previous messages. Frames can
+also show the same conversation. Closing a frame leaves its conversations and
+tasks available in the other frames.
+
+**Settings** reads option types and descriptions from r2 and offers the provider,
+API type and HTTP backend choices reported by the plugin. **Fetch models** asks
+the current provider for model names; custom identifiers remain editable. Save
+options individually, including the system and decompiler prompts. Config values
+must be a single line. Settings and API keys apply to the current r2 process;
+keys are never stored in browser storage. Existing r2ai key files and environment
+variables continue to work.
+
+**Prompts** lists templates from `r2ai -qj`, shows their commands and text, and
+can edit and save the original `.r2ai.md` file. Saving reports filesystem or HTTP
+sandbox failures and detects files changed since opening the editor. Running a
+template uses the native `r2ai -q` command at the chat frame's address, with
+optional extra instructions. The plugin runs named templates synchronously, so
+these can hold up other r2 commands until the response arrives.
+
+Use `/auto message` for tool-assisted work, `/query message` for ordinary chat,
+and `/help` for all commands. Pending tools show their name and arguments with
+**Approve** and **Decline** controls; `/stop` cancels only the selected task.
+The UI reads `r2ai -sj` without purging results and also shows tasks started from
+the r2 console. Older plugins without the async queue support ordinary chat but
+require an update for parallel requests and auto mode. Conversation history and
+drafts last until the page reloads; backend tasks remain owned by r2. Provider
+settings apply to new requests. Parallel HTTP tasks need an r2ai build that
+snapshots the request configuration; older workers can pick up the console's
+provider settings between HTTP requests.
+
+**[r2mcp]** appears when `Lc~r2mcp` reports the native plugin. Its dialog
+generates a POSIX shell command and `mcpServers` JSON for an agent to connect to
+this r2 HTTP session. The endpoint includes the current host, port and `/cmd`
+path; edit it if the agent uses a different route to the server. Choose the
+`r2pm -r r2mcp` launcher or an executable path on the agent's machine, such as
+`../radare2-mcp/src/r2mcp`.
+
+Feature checkboxes select read-only, raw execution, session and mini tool modes,
+prompt loading and analysis behavior. Expand **Tools** to enable or disable
+individual tools. The catalog follows r2mcp's mode rules and is refreshed from
+the plugin when its output is available; use matching r2mcp versions on both
+machines. The generated command keeps the existing session and decompiler.
+**Copy instruction** supplies a single-line agent prompt with a `curl -d`
+example against the same endpoint. Copy buttons select the text for manual
+copying when the browser does not permit clipboard access over HTTP.
+
 r2's default HTTP sandbox blocks opening arbitrary local files, running r2pm
 and some binary-project operations. The UI reports these backend errors instead
 of pretending the command succeeded. For a trusted local desktop session with
@@ -84,3 +135,8 @@ cannot change them.
 Run `npm test` in `www/t` for the interaction tests. `npm run test:integration`
 starts temporary loopback r2 servers to check file replacement, binary project
 round trips and r2pm output; it requires a local r2 with binary-project support.
+Set `R2AI_PLUGIN=/absolute/path/to/r2ai.dylib` (or `.so`) when running that script
+to also test r2ai against a local mock provider. The plugin must match the r2 ABI.
+Set `R2MCP_BIN=/absolute/path/to/r2mcp` with the native r2mcp plugin installed to
+also test the generated configuration and tool selections against the CLI and
+make an MCP call through the running HTTP session.

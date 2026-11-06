@@ -95,6 +95,8 @@ function runShell (command) {
 }
 
 function showManager (mode, title, html) {
+  $('ai').hidden = true;
+  $('mcp').hidden = true;
   markMode = null;
   if (!$('notes').hidden) rememberNotes();
   $('notes').hidden = true;
@@ -113,6 +115,8 @@ function rememberNotes () {
 }
 
 function openNotes () {
+  $('ai').hidden = true;
+  $('mcp').hidden = true;
   markMode = null;
   $('manager').hidden = true;
   $('menu').hidden = true;
@@ -177,6 +181,7 @@ function restoreWorkspace (layout) {
  * restored verbatim; the rest may carry a size/address argument. */
 const VERBATIM = new Set(['o', 'om', 'db', 'CC', 'dpt']);
 function safeProjectCommand (command) {
+  if (command === 'r2ai') return true;
   const match = /^([\w=]+)(?:\s+[\w.$*()+/-]+)?(?:\s*@\s*[\w.]+)?$/.exec(command.trim());
   if (PRESETS.includes(command.trim())) return true;
   return !!match && !VERBATIM.has(match[1]) && new Set(PRESETS.map((c) => c.split(' ')[0]).concat(['pdc', 'pdf', 'pdi', 'pi'])).has(match[1]);
@@ -354,6 +359,8 @@ async function packageAction (action, name = '') {
     if (result.error) throw new Error(result.error);
     await refreshPackages();
     decompilerNames = null;
+    if (uiTools.detectAI) await uiTools.detectAI();
+    if (uiTools.detectMCP) await uiTools.detectMCP();
     $('managerstatus').textContent = action === 'i' ? 'Installed. Restart r2 to load newly installed native plugins.' : 'r2pm operation completed';
   } catch (e) {
     $('managerstatus').textContent = e.message;

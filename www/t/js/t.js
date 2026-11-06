@@ -68,6 +68,8 @@ const HELP = `r2 tiles — dwm for radare2
  m then key sets a visual mark; ' then key jumps to it.
  Projects opens binary projects; Notes edits project notes; r2pm manages packages.
  Open file (or O) replaces the current files, flags and analysis with a new file.
+ r2ai opens chat, provider settings and prompts when the plugin is loaded.
+ r2mcp generates an agent command, MCP configuration and curl instruction.
  Help: click the circled ?, press ? or F1. Escape or Close dismisses help.
 
  window manager (alt+key)              pane (focused)
@@ -387,7 +389,7 @@ const endByteDrag = (e) => {
 document.addEventListener('pointerup', endByteDrag);
 document.addEventListener('pointercancel', endByteDrag);
 document.addEventListener('copy', (e) => {
-  if (!cur || !$('menu').hidden || !$('help').hidden || !$('manager').hidden || !$('notes').hidden || !window.getSelection().isCollapsed || (e.target && e.target.closest('input, textarea, [contenteditable="true"]'))) return;
+  if (!cur || !$('menu').hidden || !$('help').hidden || !$('manager').hidden || !$('notes').hidden || !$('ai').hidden || !$('mcp').hidden || !window.getSelection().isCollapsed || (e.target && e.target.closest('input, textarea, [contenteditable="true"]'))) return;
   const text = selectionText(cur);
   if (text) { e.clipboardData.setData('text/plain', text); e.preventDefault(); }
 });
@@ -434,6 +436,7 @@ function newPane (cmd, focus = true, addr = (cur && cur.addr) || seek, weight = 
   $('wm').appendChild(p.el);
   const i = panes.indexOf(cur);
   panes.splice(i < 0 ? panes.length : i + 1, 0, p);
+  if (uiTools.aiMount) uiTools.aiMount(p);
   if (S.lay === 'split' && !initializing) {
     const tree = S.splits[S.tag];
     const leaf = { id };
@@ -448,6 +451,7 @@ function newPane (cmd, focus = true, addr = (cur && cur.addr) || seek, weight = 
 /* Any size change (zoom, layout, splitter, window, the end of the CSS
  * transition) changes $R, so reload once the frame settles at a new height. */
 function resized (p) {
+  if (p.cmd === 'r2ai') return;
   if (!panes.includes(p) || p.tag !== S.tag || !p.pre.clientHeight || pageRows(p) === p.rows) return;
   clearTimeout(p.resizeTimer);
   p.resizeTimer = setTimeout(() => { if (panes.includes(p) && pageRows(p) !== p.rows) refresh(p); }, 80);
@@ -531,6 +535,7 @@ function setFocus (p) {
   if (cur) cur.el.classList.remove('f');
   cur = p || null;
   if (cur) cur.el.classList.add('f');
+  if (uiTools.aiFocus) uiTools.aiFocus(cur);
   bar();
 }
 
@@ -753,6 +758,7 @@ function arrange () {
 }
 
 async function refresh (p) {
+  if (uiTools.aiMount && uiTools.aiMount(p)) return;
   const id = p.request = (p.request || 0) + 1;
   const command = p.cmd;
   const addr = p.addr;
@@ -794,6 +800,7 @@ async function refresh (p) {
 }
 
 function render (p, reveal = true) {
+  if (p.cmd === 'r2ai') return;
   const f = p.filter.toLowerCase();
   p.view = p.lines.filter((l) => !f || l.t.toLowerCase().includes(f));
   p.cur = Math.max(0, Math.min(p.cur, p.view.length - 1));
@@ -857,6 +864,8 @@ function toast (msg) {
 
 function showHelp (show = true) {
   if (show) {
+    $('ai').hidden = true;
+    $('mcp').hidden = true;
     $('menu').hidden = true;
     $('manager').hidden = true;
     if (!$('notes').hidden) uiTools.rememberNotes();
@@ -869,6 +878,8 @@ function showHelp (show = true) {
 }
 
 function openPane () {
+  $('ai').hidden = true;
+  $('mcp').hidden = true;
   $('manager').hidden = true;
   if (!$('notes').hidden) uiTools.rememberNotes();
   $('notes').hidden = true;
@@ -880,6 +891,7 @@ function openPane () {
     else if (command === 'open-file') uiTools.openFileDialog();
     else if (command === 'notes') uiTools.openNotes();
     else if (command === 'r2pm') uiTools.openPackages();
+    else if (command === 'r2ai' && uiTools.openAI) uiTools.openAI();
     else if (command) newPane(command);
   }, { raw: true, preferDescription: true, hint: 'Enter opens your typed command · ↑↓ choose a preset · Esc cancels. Examples: pd $R, px 256 @ main, aflj' });
 }
@@ -893,6 +905,8 @@ function bindControls () {
   $('openfilebutton').onclick = uiTools.openFileDialog;
   $('notesbutton').onclick = uiTools.openNotes;
   $('packagesbutton').onclick = uiTools.openPackages;
+  $('r2aibutton').onclick = () => uiTools.openAI();
+  $('r2mcpbutton').onclick = () => uiTools.openMCP();
   $('managerclose').onclick = () => { $('manager').hidden = true; };
   $('notesclose').onclick = () => { uiTools.rememberNotes(); $('notes').hidden = true; };
   $('notestext').oninput = uiTools.rememberNotes;
@@ -1116,6 +1130,10 @@ async function console_ (c) {
   let p = vis().find((p) => p.cmd === 'console');
   try {
     const result = await runConsole(origin, c, navigation);
+    if (/^(?:L|r2ai|r2mcp|prj\s+open)(?:\s|$)/.test(c)) {
+      if (uiTools.detectAI) await uiTools.detectAI();
+      if (uiTools.detectMCP) await uiTools.detectMCP();
+    }
     if (result.fileChanged || /^prj\s+open\s/.test(c)) await uiTools.restoreSessionProject();
     let { out } = result;
     const { error } = result;
@@ -1207,7 +1225,7 @@ function paneKey (k) {
     case 'End': if (p) { p.cur = 1e9; render(p); } break;
     case 'Enter':
       if (p && stepOf(p.cmd)) r2At(p, '?v $j').then((j) => +j && seekPane(p, j.trim()));
-      else if (p && p.view[p.cur] && firstAddr(p.view[p.cur].h)) seekPane(p, firstAddr(p.view[p.cur].h));
+      else if (p && p.view && p.view[p.cur] && firstAddr(p.view[p.cur].h)) seekPane(p, firstAddr(p.view[p.cur].h));
       break;
     case 'u': case 'Backspace': undoSeek(p, -1); break;
     case 'Escape': if (p) { p.selection = null; paintSelection(p); } break;
@@ -1247,6 +1265,8 @@ function paneKey (k) {
 }
 
 document.addEventListener('keydown', (e) => {
+  if (uiTools.mcpKey && uiTools.mcpKey(e)) return;
+  if (uiTools.aiKey && uiTools.aiKey(e)) return;
   if (!$('menu').hidden) return;
   if (!$('manager').hidden || !$('notes').hidden) {
     if (e.key === 'Escape') {
@@ -1300,5 +1320,7 @@ window.onload = async () => {
   setFocus(vis()[0]);
   arrange();
   await uiTools.restoreSessionProject();
+  if (uiTools.detectAI) await uiTools.detectAI();
+  if (uiTools.detectMCP) await uiTools.detectMCP();
   refreshAll();
 };

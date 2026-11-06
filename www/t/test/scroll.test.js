@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { spawnSync } from 'node:child_process';
 
-const source = process.env.R2T_BUNDLE ? readFileSync(process.env.R2T_BUNDLE, 'utf8') : ['t.js', 'tools.js'].map((name) => readFileSync(new URL('../js/' + name, import.meta.url), 'utf8')).join('\n');
+const source = process.env.R2T_BUNDLE ? readFileSync(process.env.R2T_BUNDLE, 'utf8') : ['t.js', 'tools.js', 'r2ai.js', 'r2mcp.js'].map((name) => readFileSync(new URL('../js/' + name, import.meta.url), 'utf8')).join('\n');
 
 function harness (transport = () => undefined) {
   const commands = [];
@@ -16,6 +17,7 @@ function harness (transport = () => undefined) {
   let timer = 0;
   const node = () => {
     const classes = new Set();
+    const matches = new Map();
     const captures = new Set();
     return {
       classList: {
@@ -50,6 +52,7 @@ function harness (transport = () => undefined) {
         }
       },
       get innerHTML () { return this.html || ''; },
+      querySelector (selector) { if (!matches.has(selector)) matches.set(selector, node()); return matches.get(selector); },
       querySelectorAll (selector) { return this.children.filter((el) => selector === '.splitter' && el.className.startsWith('splitter')); },
       appendChild (el) { this.children.push(el); el.parentNode = this; },
       insertBefore (el) { this.appendChild(el); },
@@ -74,7 +77,8 @@ function harness (transport = () => undefined) {
         listeners.get(name).push(fn);
       }
     },
-    window: { location: { pathname: '/t/index.html' }, localStorage: { setItem (k, v) { storage.set(k, v); }, getItem (k) { return storage.get(k) ?? null; } }, getComputedStyle: () => ({ lineHeight: '20px' }), getSelection: () => nativeSelection },
+    window: { location: { pathname: '/t/index.html', origin: 'http://localhost:9090' }, localStorage: { setItem (k, v) { storage.set(k, v); }, getItem (k) { return storage.get(k) ?? null; } }, getComputedStyle: () => ({ lineHeight: '20px' }), getSelection: () => nativeSelection },
+    URL,
     TextEncoder,
     TextDecoder,
     btoa,
@@ -108,6 +112,8 @@ function harness (transport = () => undefined) {
       decompilerCommand, updateDecompilerControls, updateDecompilerOptions, saveBinaryProject, loadBinaryProject,
       openProjects, openNotes, metadataCommand, readProjectMetadata, drawPackages, packageAction, refreshPackages,
       replaceFile, openFileDialog, restoreSessionProject,
+      mcp, detectMCP, openMCP, mcpOptions, mcpBuild, mcpEligible, mcpParseTools, mcpCopy, mcpEndpoint,
+      ai, detectAI, openAI, aiNewChat, aiSelect, aiSend, aiSubmit, aiPoll, aiTaskAction, aiCommand, aiSaveOption, aiSettings, aiPrompts, setFocus,
       setFile: (s) => { file = s; },
       toggleTie, setAddress, beginMark, finishMark, yankBytes, pasteBytes, listBinaryProjects, restoreWorkspace,
       setNotes: (s) => { notesText = s; },
@@ -1005,4 +1011,251 @@ test('project notes and saved frame offsets return after reloading the page', as
   assert.equal(h.api.getNotes(), 'Persistent notes 🐈');
   assert.equal(h.api.panes[0].addr, '0x3000');
   assert.equal(h.api.panes[0].cmd, 'px 32');
+});
+
+function aiHarness (installed = true) {
+  const config = new Map([
+    ['r2ai.api', 'ollama'], ['r2ai.model', 'test-model'], ['r2ai.async', false],
+    ['r2ai.async.purge', true], ['r2ai.system', 'Be helpful'], ['r2ai.history', false],
+    ['r2ai.markdown', true], ['r2ai.clippy', false], ['r2ai.apitype', 'chat'],
+    ['log.cons', false], ['log.quiet', false]
+  ]);
+  const tasks = [];
+  const submitted = [];
+  const rawCommands = [];
+  let next = 1;
+  const metadata = () => [...config].filter(([name]) => name.startsWith('r2ai.')).map(([name, value]) => ({ name, value, type: typeof value === 'boolean' ? 'bool' : 'str', desc: name }));
+  const h = harness((body) => {
+    if (body === 'e??j r2ai.') return JSON.stringify(installed ? metadata() : []);
+    if (body.startsWith('e r2ai.')) return String(config.get(body.slice(2)) ?? '');
+    if (body === 'r2ai -sj @e:r2ai.async.purge=false') return JSON.stringify({ tasks });
+    if (!body.startsWith('js base64:')) return;
+    let output;
+    vm.runInNewContext(Buffer.from(body.slice(10), 'base64').toString(), {
+      r2: {
+        log: (s) => { output = s; },
+        cmd: (cmd) => {
+          rawCommands.push(cmd);
+          if (cmd === '?v $$') return '0x1000';
+          if (cmd.startsWith('e ')) return String(config.get(cmd.slice(2)) ?? '');
+          if (cmd.startsWith("'e ")) {
+            const [key, ...rest] = cmd.slice(3).split('=');
+            const value = rest.join('=');
+            if (value === '?') return key === 'r2ai.api' ? 'ollama\nopenai\n' : 'chat\ngenerate\n';
+            if (key === 'r2ai.api' && !['ollama', 'openai'].includes(value)) return 'ERROR: Invalid provider';
+            config.set(key, typeof config.get(key) === 'boolean' ? value === 'true' : value);
+          }
+          if (cmd.startsWith("'r2ai -s")) {
+            const match = /-s([ynk]) (\d+)/.exec(cmd);
+            const t = tasks.find((t) => t.id === +match[2]);
+            if (match[1] === 'k') tasks.splice(tasks.indexOf(t), 1);
+            else t.state = 'running';
+            return ({ y: 'Approved', n: 'Declined', k: 'Killed' })[match[1]] + ' task ' + match[2];
+          }
+          if (cmd.startsWith("'r2ai -qj")) return JSON.stringify([{ name: 'explain', valid: true, command: 'pdc', prompt: 'Explain' }]);
+          if (cmd.startsWith("'r2ai -q ")) return 'Template result';
+          if (cmd.startsWith("'r2ai ")) {
+            submitted.push(cmd);
+            const t = { id: next++, title: cmd.slice(6), state: 'running', kind: cmd.startsWith("'r2ai -a ") ? 'auto' : 'query' };
+            tasks.push(t);
+            return '[async] task ' + t.id + ' queued (query)';
+          }
+          return '';
+        }
+      }
+    });
+    return output;
+  });
+  return { ...h, tasks, submitted, config, rawCommands };
+}
+
+test('r2ai button is conditional on plugin metadata; options use plugin choices and reject invalid values', async () => {
+  const absent = aiHarness(false);
+  assert.equal(await absent.api.detectAI(), false);
+  assert.equal(absent.el('r2aibutton').hidden, true);
+  const h = aiHarness();
+  assert.equal(await h.api.detectAI(), true);
+  assert.equal(h.el('r2aibutton').hidden, false);
+  await h.api.aiSettings();
+  assert.match(h.el('aioptions').innerHTML, /<option>openai<\/option>/);
+  const index = h.api.ai.options.findIndex((o) => o.name === 'r2ai.api');
+  await h.api.aiSaveOption(index, 'openai');
+  assert.equal(h.config.get('r2ai.api'), 'openai');
+  await assert.rejects(h.api.aiSaveOption(index, 'unknown'), /Invalid provider/);
+  await assert.rejects(h.api.aiSaveOption(index, 'openai\ne scr.color=0'), /single line/);
+});
+
+test('parallel r2ai conversations retain drafts and attach replies to their originating chat', async () => {
+  const h = aiHarness();
+  await h.api.detectAI();
+  const a = h.api.aiNewChat('one');
+  await h.api.aiSend('FIRST');
+  h.el('aiinput').value = 'unfinished';
+  const b = h.api.aiNewChat('two');
+  await h.api.aiSend('SECOND');
+  assert.equal(h.tasks.length, 2);
+  h.tasks[0].state = 'complete'; h.tasks[0].output = 'answer one <script>bad()</script>';
+  h.tasks[1].state = 'complete'; h.tasks[1].output = 'answer two';
+  await h.api.aiPoll();
+  assert.equal(a.reply.content, h.tasks[0].output);
+  assert.equal(b.reply.content, 'answer two');
+  h.api.aiSelect(a.id);
+  assert.equal(h.el('aiinput').value, 'unfinished');
+  assert.match(h.el('aimessages').innerHTML, /&#60;script&#62;/);
+  await h.api.aiSend('FOLLOWUP');
+  assert.match(h.submitted[2], /FIRST/);
+  assert.match(h.submitted[2], /answer one/);
+  assert.doesNotMatch(h.submitted[2], /SECOND|answer two/);
+  assert.equal(h.api.ai.chats.length, 2, 'completed tasks must not reappear as duplicate chats');
+  assert.equal(h.config.get('r2ai.async'), false, 'temporary settings restored');
+});
+
+test('slash commands switch conversations, never dispatch unknown commands, and preserve literal prose', async () => {
+  const h = aiHarness();
+  await h.api.detectAI();
+  h.api.aiNewChat('first');
+  await h.api.aiSubmit('/new second');
+  await h.api.aiSubmit('/chat first');
+  assert.equal(h.api.ai.selected, 1);
+  await h.api.aiSubmit('/unknown');
+  assert.equal(h.submitted.length, 0);
+  const text = '//hello; e r2ai.api=evil | !sh\n`?e bad` @ 0x0 "café"';
+  await h.api.aiSubmit(text);
+  assert.equal(h.submitted[0], "'r2ai User message:\n" + text.slice(1));
+  assert.equal(h.config.get('r2ai.api'), 'ollama');
+  await h.api.aiSubmit('/clear');
+  assert.match(h.el('aistatus').textContent, /Stop the task/);
+  await h.api.aiSubmit('/stop');
+  assert.equal(h.api.ai.chats[0].busy, false);
+});
+
+test('task approvals target the selected id and vanished tasks become idle with an explanation', async () => {
+  const h = aiHarness();
+  await h.api.detectAI();
+  const chat = h.api.aiNewChat();
+  await h.api.aiSubmit('/auto inspect');
+  h.tasks[0].state = 'wait-approve';
+  h.tasks[0].pending_tool = 'r2cmd'; h.tasks[0].pending_tool_args = '{"command":"af"}';
+  await h.api.aiPoll();
+  assert.equal(h.el('aitool').hidden, false);
+  await h.api.aiTaskAction('n');
+  assert.ok(h.rawCommands.includes("'r2ai -sn 1"));
+  h.tasks.length = 0;
+  await h.api.aiPoll();
+  assert.equal(chat.busy, false);
+  assert.match(chat.reply.content, /no longer available/);
+});
+
+test('named prompts use the native synchronous runner and do not enable async within template commands', async () => {
+  const h = aiHarness();
+  await h.api.detectAI();
+  const chat = h.api.aiNewChat();
+  await h.api.aiSubmit('/prompt explain use simple language');
+  assert.ok(h.rawCommands.includes("'r2ai -q explain use simple language"));
+  assert.ok(h.rawCommands.includes("'e r2ai.async=false"));
+  assert.equal(chat.reply.content, 'Template result');
+  assert.equal(chat.busy, false);
+});
+
+test('multiple r2ai frames have independent conversation tabs and route sends to the selected conversation', async () => {
+  const h = aiHarness();
+  await h.api.detectAI();
+  const left = h.api.newPane('r2ai');
+  const right = h.api.newPane('r2ai');
+  assert.notEqual(left.aiChatId, right.aiChatId);
+  const leftId = left.aiChatId;
+  const rightId = right.aiChatId;
+  h.api.setFocus(left);
+  left.aiElements.aiinput.value = 'left question';
+  await h.api.aiSubmit();
+  h.api.setFocus(right);
+  right.aiElements.aiinput.value = 'right question';
+  await h.api.aiSubmit();
+  assert.match(h.submitted[0], /left question/);
+  assert.match(h.submitted[1], /right question/);
+  assert.match(left.aiElements.aiconversations.innerHTML, /role="tab"/);
+  assert.equal(left.aiChatId, leftId);
+  h.api.aiSelect(leftId);
+  assert.equal(right.aiChatId, leftId);
+  assert.equal(left.aiChatId, leftId);
+  h.api.aiSelect(rightId);
+  h.tasks[0].state = 'complete'; h.tasks[0].output = 'left answer';
+  h.tasks[1].state = 'complete'; h.tasks[1].output = 'right answer';
+  await h.api.aiPoll();
+  assert.match(left.aiElements.aimessages.innerHTML, /left answer/);
+  assert.doesNotMatch(left.aiElements.aimessages.innerHTML, /right answer/);
+  assert.match(right.aiElements.aimessages.innerHTML, /right answer/);
+  assert.equal(h.requests.some((r) => r.includes('scr.color=3;r2ai')), false, 'refreshing a chat must not execute a bare AI query');
+});
+
+test('r2mcp button requires the plugin and its dialog derives the current command endpoint', async () => {
+  const missing = harness((cmd) => cmd === 'Lc~r2mcp' ? 'another_plugin r2mcp helper\n' : undefined);
+  assert.equal(await missing.api.detectMCP(), false);
+  assert.equal(missing.el('r2mcpbutton').hidden, true);
+  const h = harness((cmd) => cmd === 'Lc~r2mcp' ? 'r2mcp      MCP integration\n' : cmd === 'r2mcp |' ? 'show_info MHFRN Information\nextra_tool H Extra HTTP tool\n' : undefined);
+  await h.api.openMCP();
+  assert.equal(h.el('r2mcpbutton').hidden, false);
+  assert.equal(h.el('mcp').hidden, false);
+  assert.equal(h.el('mcpendpoint').value, 'http://localhost:9090/cmd');
+  assert.equal(h.api.mcp.tools.find((t) => t.name === 'extra_tool').description, 'Extra HTTP tool');
+  assert.match(h.el('mcpcommand').value, /^r2pm -r r2mcp -u http:\/\/localhost:9090\/cmd -C text$/);
+  assert.match(h.el('mcpprompt').value, /curl -sS -d 'ij' http:\/\/localhost:9090\/cmd/);
+  const config = JSON.parse(h.el('mcpjson').value).mcpServers.radare2;
+  assert.equal(config.command, 'r2pm');
+  assert.deepEqual(config.args, ['-r', 'r2mcp', '-u', 'http://localhost:9090/cmd', '-C', 'text']);
+  let prevented = false;
+  h.event('keydown', { key: 'Escape', preventDefault () { prevented = true; } });
+  assert.equal(h.el('mcp').hidden, true);
+  assert.equal(prevented, true);
+});
+
+test('r2mcp modes gate raw tools, readonly overrides HTTP, and disabled tools survive mode switches', async () => {
+  const h = harness((cmd) => cmd === 'Lc~r2mcp' ? 'r2mcp plugin' : '');
+  await h.api.openMCP();
+  const options = h.api.mcpOptions();
+  const names = (o) => h.api.mcpEligible(o).map((t) => t.name);
+  assert.ok(names(options).includes('set_comment'));
+  assert.ok(!names(options).includes('run_command'));
+  assert.ok(names({ ...options, run: true }).includes('run_command'));
+  assert.ok(!names({ ...options, readonly: true, run: true }).includes('run_command'));
+  assert.ok(!names({ ...options, readonly: true }).includes('set_comment'));
+  assert.ok(names({ ...options, readonly: true }).includes('hexdump'));
+  assert.ok(names({ ...options, sessions: true }).includes('open_session'));
+  h.api.mcp.excluded.add('set_comment');
+  assert.match(h.api.mcpBuild(options).command, /-E set_comment/);
+  assert.doesNotMatch(h.api.mcpBuild({ ...options, readonly: true }).command, /-E set_comment/);
+  assert.match(h.api.mcpBuild(options).command, /-E set_comment/);
+  h.el('mcpnone').onclick();
+  assert.match(h.el('mcpcommand').value, /-e ''$/);
+  h.el('mcpall').onclick();
+  assert.doesNotMatch(h.el('mcpcommand').value, /-e |-E /);
+});
+
+test('MCP shell command and JSON preserve executable paths and quoted arguments exactly', async () => {
+  const h = harness((cmd) => cmd === 'Lc~r2mcp' ? 'r2mcp plugin' : '');
+  await h.api.openMCP();
+  const options = { ...h.api.mcpOptions(), launcher: 'executable', executable: "/tmp/agent's dir/$(printf injected)/r2mcp", endpoint: "http://localhost:9090/a'b/cmd", content: 'both', promptdir: '/tmp/prompts with spaces' };
+  const result = h.api.mcpBuild(options);
+  const config = JSON.parse(result.json).mcpServers.radare2;
+  assert.equal(config.command, options.executable);
+  assert.ok(config.args.includes(options.endpoint));
+  const shell = spawnSync('/bin/sh', ['-c', 'set -- ' + result.command + '; printf "%s\\n" "$@"'], { encoding: 'utf8' });
+  assert.equal(shell.status, 0, shell.stderr);
+  assert.deepEqual(shell.stdout.trimEnd().split('\n'), [config.command, ...config.args]);
+  assert.throws(() => h.api.mcpBuild({ ...options, endpoint: 'http://localhost:9090' }), /ending in \/cmd/);
+  assert.throws(() => h.api.mcpBuild({ ...options, executable: 'line\nbreak' }), /single-line/);
+  h.el('mcpendpoint').value = 'not a URL';
+  h.el('mcpsettings').oninput();
+  assert.equal(h.el('mcpcommand').value, '');
+  assert.equal(h.el('mcpjson').value, '');
+});
+
+test('MCP copy falls back to selectable text when HTTP clipboard access is unavailable', async () => {
+  const h = harness((cmd) => cmd === 'Lc~r2mcp' ? 'r2mcp plugin' : '');
+  await h.api.openMCP();
+  let selected = false;
+  h.el('mcpjson').select = () => { selected = true; };
+  await h.api.mcpCopy('json');
+  assert.equal(selected, true);
+  assert.match(h.el('mcpstatus').textContent, /Ctrl\+C or Cmd\+C/);
 });
