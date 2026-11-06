@@ -439,7 +439,34 @@ test('layout cycling and splitters resize columns and adjacent rows', () => {
   assert.equal(h.api.S.lay, 'grid');
   assert.ok(wm.querySelectorAll('.splitter').some((el) => el.className === 'splitter x'));
   h.api.wmKey('Space');
+  assert.equal(h.api.S.lay, 'fib');
+  h.api.wmKey('Space');
   assert.equal(h.api.S.lay, 'tile');
+});
+
+test('fibonacci layout spirals clockwise and resizes each split', () => {
+  const h = harness();
+  const wm = h.el('wm');
+  wm.clientWidth = 1000;
+  wm.clientHeight = 800;
+  for (let i = 0; i < 4; i++) h.api.newPane('afl', false);
+  h.api.S.mfact = 0.5;
+  h.api.wmKey('KeyF');
+  const rect = (i) => Array.from(h.api.panes[i].rect, Math.round);
+  assert.equal(h.api.S.lay, 'fib');
+  assert.deepEqual(rect(0), [0, 0, 500, 800]);
+  assert.deepEqual(rect(1), [500, 0, 500, 400]);
+  assert.deepEqual(rect(2), [750, 400, 250, 400]);
+  assert.deepEqual(rect(3), [500, 400, 250, 400]);
+  const handles = wm.querySelectorAll('.splitter');
+  assert.equal(handles.length, 3);
+  const right = handles[2];
+  right.onpointerdown({ button: 0, pointerId: 3, clientX: 750, preventDefault () {} });
+  h.event('pointermove', { pointerId: 3, clientX: 700 });
+  h.event('pointerup', { pointerId: 3 });
+  assert.equal(h.api.S.fib[2], 0.6);
+  assert.deepEqual(rect(2), [700, 400, 300, 400]);
+  assert.deepEqual(rect(3), [500, 400, 200, 400]);
 });
 
 test('resizing keeps adjacent panes visible and leaves other track sizes intact', () => {

@@ -28,7 +28,7 @@ Hex and ASCII highlights stay in sync. Shift-click extends the selection,
 Cmd/Ctrl+C copies hex bytes, and Escape clears it. Drag past the top or bottom
 edge to keep selecting as the pane scrolls. Each pane keeps its own selection.
 
-Click the layout symbol to cycle tile, monocle and grid modes. Drag the gaps
+Click the layout symbol to cycle tile, monocle, grid and fibonacci (spiral) modes. Drag the gaps
 between panels to resize columns or individual rows; sizes persist with the
 layout.
 

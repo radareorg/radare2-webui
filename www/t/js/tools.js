@@ -155,7 +155,7 @@ function restoreWorkspace (layout) {
   const wasInitializing = initializing;
   lastSeek = address(layout.seek || '') || lastSeek;
   initializing = true;
-  for (const key of ['tag', 'lay', 'mfact', 'nmaster', 'gcols', 'grows', 'splits', 'hist']) {
+  for (const key of ['tag', 'lay', 'mfact', 'nmaster', 'gcols', 'grows', 'fib', 'splits', 'hist']) {
     if (Object.hasOwn(layout, key)) S[key] = layout[key];
   }
   const tag = S.tag;

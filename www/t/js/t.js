@@ -5,7 +5,7 @@
 const $ = (id) => document.getElementById(id);
 const ROOT = window.location.pathname.split('/').slice(0, -2).join('/');
 const COLOR = 'e scr.color=3;'; /* r2 http resets scr.color on every request */
-const LAYOUTS = { tile: '[]=', monocle: '[M]', grid: '[+]', split: '[|]' };
+const LAYOUTS = { tile: '[]=', monocle: '[M]', grid: '[+]', fib: '[@]', split: '[|]' };
 /* Frame presets, grouped so that typing a group name (debug, binary…) in the
  * picker lists the whole group. */
 const PANELS = [
@@ -79,7 +79,7 @@ const HELP = `r2 tiles — dwm for radare2
  ⇧enter     new console                g          goto (fuzzy flags)
  p          new pane (fuzzy)           :          r2 command (into console)
  ⇧c         close pane                 c          change pane command
- t m g      tile / monocle / grid      p P        cycle print mode
+ t m g f    tile/monocle/grid/fib      p P        cycle print mode
  space      next layout                /          filter lines
  1-9        view tag                   x          xrefs to here
  ⇧1-9       send pane to tag           ;  n       comment / rename function
@@ -94,7 +94,7 @@ const HELP = `r2 tiles — dwm for radare2
  writes (asm, string, hex) and asm/hex options. Shift+right-click: native menu.
  Click the layout symbol to cycle modes. Drag pane separators to resize.`;
 
-const S = { tag: 1, lay: 'tile', mfact: 0.55, nmaster: 1, gcols: [], grows: [], splits: {}, hist: [], panes: [] };
+const S = { tag: 1, lay: 'tile', mfact: 0.55, nmaster: 1, gcols: [], grows: [], fib: [], splits: {}, hist: [], panes: [] };
 const panes = [];
 let cur = null;
 let seek = '';
@@ -682,12 +682,40 @@ function arrange () {
       if (vertical) { place(node.a, x, y, first, h); place(node.b, x + first, y, w - first, h); } else { place(node.a, x, y, w, first); place(node.b, x, y + first, w, h - first); }
     };
     place(tree, 0, 0, W, H);
+  } else if (S.lay === 'fib') {
+    /* dwm fibonacci spiral: each frame takes part of the remaining area,
+     * turning clockwise (left, top, right, bottom). The first split is the
+     * master factor; the others keep their own ratios. */
+    if (!Array.isArray(S.fib)) S.fib = [];
+    let [x, y, w, h] = [0, 0, W, H];
+    v.forEach((p, i) => {
+      if (i === n - 1) { rects.set(p.id, [x, y, w, h]); return; }
+      const vertical = i % 2 === 0;
+      const after = i % 4 >= 2;
+      const size = vertical ? w : h;
+      const ratio = i ? S.fib[i] || 0.5 : S.mfact;
+      const first = size * ratio;
+      splitter(vertical ? 'x' : 'y', (vertical ? x : y) + (after ? size - first : first), vertical ? y : x, vertical ? h : w, (d) => {
+        const min = Math.min(0.4, (vertical ? 80 : 40) / size);
+        const next = clamp(ratio + (after ? -d : d) / size, min, 1 - min);
+        if (i) S.fib[i] = next; else S.mfact = next;
+      });
+      if (vertical) {
+        rects.set(p.id, [after ? x + w - first : x, y, first, h]);
+        if (!after) x += first;
+        w -= first;
+      } else {
+        rects.set(p.id, [x, after ? y + h - first : y, w, first]);
+        if (!after) y += first;
+        h -= first;
+      }
+    });
   }
   panes.forEach((p) => { p.el.style.display = p.tag === S.tag && (S.lay !== 'monocle' || p === cur) ? '' : 'none'; });
   v.forEach((p, i) => {
     let r;
     if (S.lay === 'monocle') r = [0, 0, W, H];
-    else if (S.lay === 'split') r = rects.get(p.id);
+    else if (S.lay === 'split' || S.lay === 'fib') r = rects.get(p.id);
     else if (S.lay === 'grid') {
       const row = i / cols | 0;
       const col = i % cols;
@@ -1138,8 +1166,8 @@ function wmKey (c, sh) {
     case '+KeyJ': case '+KeyK': if (cur) swap(nth(k === '+KeyJ' ? 1 : -1)); break;
     case 'KeyH': case 'KeyL': S.mfact = Math.min(0.9, Math.max(0.1, S.mfact + (k === 'KeyL' ? 0.05 : -0.05))); break;
     case 'KeyI': case 'KeyD': S.nmaster = Math.max(0, S.nmaster + (k === 'KeyI' ? 1 : -1)); break;
-    case 'KeyT': case 'KeyM': case 'KeyG': S.lay = { KeyT: 'tile', KeyM: 'monocle', KeyG: 'grid' }[k]; break;
-    case 'Space': { const l = ['tile', 'monocle', 'grid']; S.lay = l[(l.indexOf(S.lay) + 1) % l.length]; break; }
+    case 'KeyT': case 'KeyM': case 'KeyG': case 'KeyF': S.lay = { KeyT: 'tile', KeyM: 'monocle', KeyG: 'grid', KeyF: 'fib' }[k]; break;
+    case 'Space': { const l = ['tile', 'monocle', 'grid', 'fib']; S.lay = l[(l.indexOf(S.lay) + 1) % l.length]; break; }
     case 'Enter':
       if (cur && v.length > 1) {
         const z = cur === v[0] ? v[1] : cur;
