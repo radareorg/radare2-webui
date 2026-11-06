@@ -106,7 +106,7 @@ function harness (transport = () => undefined) {
       bindControls,
       runConsole, console_, r2At, evalMenu, saveEval, splitFrame, newPane, closePane, cyclePrint,
       decompilerCommand, updateDecompilerControls, updateDecompilerOptions, saveBinaryProject, loadBinaryProject,
-      openProjects, openNotes, metadataCommand, readProjectMetadata, drawPackages, packageAction,
+      openProjects, openNotes, metadataCommand, readProjectMetadata, drawPackages, packageAction, refreshPackages,
       replaceFile, openFileDialog, restoreSessionProject,
       setFile: (s) => { file = s; },
       toggleTie, setAddress, beginMark, finishMark, yankBytes, pasteBytes, listBinaryProjects, restoreWorkspace,
@@ -843,9 +843,10 @@ test('project dialog lists binary projects and excludes legacy scripts', async (
 test('r2pm actions validate package names and show backend output', async () => {
   const h = harness((body) => {
     if (body === 'e log.cons;e log.quiet') return 'false\nfalse\n';
-    if (body.startsWith('!r2pm -i r2ghidra ')) return 'Installed\n__r2pm_exit__\n0x0\n';
-    if (body.startsWith('!r2pm -sj')) return '[{"name":"r2ghidra","desc":"Decompiler"}]\n__r2pm_exit__\n0x0\n';
-    if (body.startsWith('!r2pm -lj')) return '["r2ghidra"]\n__r2pm_exit__\n0x0\n';
+    if (body === 'e dir.prefix') return '/usr/local\n';
+    if (body.startsWith('!"/usr/local/bin/r2pm" -i r2ghidra ')) return 'Installed\n__r2pm_exit__\n0x0\n';
+    if (body === 'r2pm -sj') return '[{"name":"r2ghidra","desc":"Decompiler"}]\n';
+    if (body === 'r2pm -lj') return '["r2ghidra"]\n';
   });
   h.el('packagefilter').value = '';
   await h.api.packageAction('i', 'r2ghidra');
@@ -854,6 +855,31 @@ test('r2pm actions validate package names and show backend output', async () => 
   const count = h.requests.length;
   await h.api.packageAction('i', 'r2ghidra;rm -rf /');
   assert.equal(h.requests.length, count);
+});
+
+test('r2pm falls back to PATH and older shells when the prefix or built-in is missing', async () => {
+  const h = harness((body) => {
+    if (body === 'e log.cons;e log.quiet') return 'false\nfalse\n';
+    if (body === 'e dir.prefix') return '/opt/r2\n';
+    if (body.startsWith('!"/opt/r2/bin/r2pm"')) return 'sh: /opt/r2/bin/r2pm: No such file or directory\n__r2pm_exit__\n0x7f\n';
+    if (body.startsWith('!r2pm -sj')) return '[{"name":"r2dec","desc":"Decompiler"}]\n__r2pm_exit__\n0x0\n';
+    if (body.startsWith('!r2pm -lj')) return '[]\n__r2pm_exit__\n0x0\n';
+    return '';
+  });
+  await h.api.refreshPackages();
+  assert.match(h.el('packagelist').innerHTML, /r2dec/);
+  assert.match(h.el('managerstatus').textContent, /1 packages · 0 installed/);
+});
+
+test('r2pm explains the HTTP sandbox instead of showing an empty list', async () => {
+  const h = harness((body) => {
+    if (body === 'e log.cons;e log.quiet') return 'false\nfalse\n';
+    if (body === 'e http.sandbox') return 'true\n';
+    if (body.startsWith('!')) return '__r2pm_exit__\n0x1\n';
+    return '';
+  });
+  await h.api.refreshPackages();
+  assert.match(h.el('managerstatus').textContent, /HTTP sandbox/);
 });
 
 test('decai options capture console output as iaito does, including equals in values', async () => {

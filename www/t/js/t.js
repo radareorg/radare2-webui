@@ -6,10 +6,51 @@ const $ = (id) => document.getElementById(id);
 const ROOT = window.location.pathname.split('/').slice(0, -2).join('/');
 const COLOR = 'e scr.color=3;'; /* r2 http resets scr.color on every request */
 const LAYOUTS = { tile: '[]=', monocle: '[M]', grid: '[+]', split: '[|]' };
-const PRESETS = ['pd $R', 'px $R*16', 'pxr $R*8', 'pdco', 'pds', 'agf', 'afl', 'iz', 'ii', 'is', 'iS', 'ie', 'i', 'f', 'axt', 'afi', 'dr=', 'dbt', 'dm', 'console'];
+/* Frame presets, grouped so that typing a group name (debug, binary…) in the
+ * picker lists the whole group. */
+const PANELS = [
+  ['pd $R', 'Code · Disassembly with instruction bytes'],
+  ['pdf', 'Code · Whole function disassembly'],
+  ['pdco', 'Code · Decompiler with offsets'],
+  ['pds', 'Code · Disassembly summary (calls, strings)'],
+  ['agf', 'Code · Function graph'],
+  ['px $R*16', 'Data · Hex dump with ASCII'],
+  ['pxr $R*8', 'Data · Pointer references (data refs)'],
+  ['iz', 'Data · Strings'],
+  ['CC', 'Data · Comments'],
+  ['f', 'Data · Flags'],
+  ['afl', 'Analysis · Functions'],
+  ['afi', 'Analysis · Function information'],
+  ['afb', 'Analysis · Basic blocks of the function'],
+  ['afv', 'Analysis · Function arguments and variables'],
+  ['axt', 'Analysis · Cross references to here'],
+  ['axf', 'Analysis · Cross references from here'],
+  ['i', 'Binary · File information'],
+  ['ih', 'Binary · Headers'],
+  ['iS', 'Binary · Sections'],
+  ['iSS', 'Binary · Segments'],
+  ['ie', 'Binary · Entry points'],
+  ['iE', 'Binary · Exports'],
+  ['ii', 'Binary · Imports'],
+  ['is', 'Binary · Symbols'],
+  ['il', 'Binary · Linked libraries'],
+  ['ir', 'Binary · Relocations'],
+  ['ic', 'Binary · Classes and methods'],
+  ['o', 'IO · Open files'],
+  ['om', 'IO · IO maps'],
+  ['dr=', 'Debug · Registers'],
+  ['drr', 'Debug · Register references (telescoping)'],
+  ['pxr $R*8 @ SP', 'Debug · Stack with pointer references'],
+  ['dbt', 'Debug · Backtrace'],
+  ['db', 'Debug · Breakpoints'],
+  ['dm', 'Debug · Memory maps'],
+  ['dmm', 'Debug · Loaded modules'],
+  ['dpt', 'Debug · Threads'],
+  ['console', 'Command output']
+];
+const PRESETS = PANELS.map(([value]) => value);
 const PRINT = ['pd $R', 'px $R*16', 'pxr $R*8', 'pdco', 'pds', 'agf'];
-const DESCRIPTIONS = ['Disassembly with instruction bytes', 'Hex dump with ASCII', 'Hex dump with pointer references', 'Decompiler with offsets', 'Disassembly summary', 'Function graph', 'Functions', 'Strings', 'Imports', 'Symbols', 'Sections', 'Entry points', 'File information', 'Flags', 'Cross references', 'Function information', 'Registers', 'Backtrace', 'Memory maps', 'Command output'];
-const PANE_ACTIONS = PRESETS.map((value, i) => ({ value, detail: DESCRIPTIONS[i] }));
+const PANE_ACTIONS = PANELS.map(([value, detail]) => ({ value, detail }));
 PANE_ACTIONS.push({ value: 'projects', detail: 'Open or save a binary project' }, { value: 'notes', detail: 'Edit notes saved with the project' }, { value: 'r2pm', detail: 'Search, install or uninstall packages' });
 PANE_ACTIONS.push({ value: 'open-file', detail: 'Open a file and replace the current files and analysis' });
 const HELP = `r2 tiles — dwm for radare2

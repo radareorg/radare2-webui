@@ -173,9 +173,13 @@ function restoreWorkspace (layout) {
   arrange();
 }
 
+/* Presets that open, map or set something when given arguments are only
+ * restored verbatim; the rest may carry a size/address argument. */
+const VERBATIM = new Set(['o', 'om', 'db', 'CC', 'dpt']);
 function safeProjectCommand (command) {
   const match = /^([\w=]+)(?:\s+[\w.$*()+/-]+)?(?:\s*@\s*[\w.]+)?$/.exec(command.trim());
-  return !!match && new Set(PRESETS.map((c) => c.split(' ')[0]).concat(['pdc', 'pdf', 'pdi', 'pi'])).has(match[1]);
+  if (PRESETS.includes(command.trim())) return true;
+  return !!match && !VERBATIM.has(match[1]) && new Set(PRESETS.map((c) => c.split(' ')[0]).concat(['pdc', 'pdf', 'pdi', 'pi'])).has(match[1]);
 }
 
 async function loadBinaryProject (path) {
@@ -298,18 +302,44 @@ function drawPackages () {
     .map((p) => `<div><span><strong>${esc(p.name)}</strong><span class="detail">${esc(p.desc)}</span></span><button type="button" data-package="${esc(p.name)}" data-action="${installedPackages.has(p.name) ? 'u' : 'i'}">${installedPackages.has(p.name) ? 'Uninstall' : 'Install'}</button></div>`).join('');
 }
 
+/* GUI-launched hosts (Finder, Dock, desktop menus) get a minimal PATH, so
+ * run r2pm from r2's own prefix and only fall back to a PATH lookup. */
+let r2pmPath = '';
+async function runR2pm (args) {
+  if (!r2pmPath) {
+    const prefix = (await r2('e dir.prefix')).trim();
+    r2pmPath = prefix ? '"' + utilityPath(prefix) + '/bin/r2pm"' : 'r2pm';
+  }
+  const result = await runShell(r2pmPath + ' ' + args);
+  if (!result.error || r2pmPath === 'r2pm' || !/not found|not recognized|no such file/i.test(strip(result.out))) return result;
+  r2pmPath = 'r2pm';
+  return runShell('r2pm ' + args);
+}
+
+/* The built-in r2pm command needs no shell or PATH; older r2 lacks it. */
+async function r2pmList (flag) {
+  const builtin = cleanOutput(await r2('r2pm ' + flag));
+  if (builtin) return JSON.parse(builtin);
+  const result = await runR2pm(flag);
+  if (result.error) {
+    $('packageoutput').textContent = strip(result.out).trim();
+    throw new Error(result.error);
+  }
+  return JSON.parse(cleanOutput(result.out));
+}
+
 async function refreshPackages () {
   $('managerstatus').textContent = 'Loading package database…';
   try {
-    const available = await runShell('r2pm -sj');
-    const installed = await runShell('r2pm -lj');
-    if (available.error || installed.error) throw new Error(available.error || installed.error);
-    packages = JSON.parse(cleanOutput(available.out));
-    installedPackages = new Set(JSON.parse(cleanOutput(installed.out)));
+    packages = await r2pmList('-sj');
+    installedPackages = new Set(await r2pmList('-lj'));
     drawPackages();
     $('managerstatus').textContent = `${packages.length} packages · ${installedPackages.size} installed`;
   } catch (e) {
-    $('managerstatus').textContent = 'Cannot load r2pm: ' + e.message;
+    const sandboxed = (await r2('e http.sandbox').catch(() => '')).trim() === 'true';
+    $('managerstatus').textContent = sandboxed
+      ? 'r2pm is blocked by the HTTP sandbox. Restart r2 with -e http.sandbox=false to manage packages.'
+      : 'Cannot load r2pm: ' + e.message;
   }
 }
 
@@ -319,7 +349,7 @@ async function packageAction (action, name = '') {
   $('packageoutput').textContent = 'Running r2pm…';
   $('managerbody').querySelectorAll('button').forEach((b) => { b.disabled = true; });
   try {
-    const result = await runShell(`r2pm -${action}${name ? ' ' + name : ''}`);
+    const result = await runR2pm(`-${action}${name ? ' ' + name : ''}`);
     $('packageoutput').textContent = strip(result.out).slice(-1000000);
     if (result.error) throw new Error(result.error);
     await refreshPackages();
