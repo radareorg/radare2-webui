@@ -186,6 +186,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, WKNavigationDel
         return (url.port ?? defaultPort) == (server.port ?? defaultPort)
     }
 
+    func localWebURL(matching url: URL) -> URL? {
+        guard case .local(_, let settings) = source, isSameServer(url) else { return nil }
+        return source.url.appendingPathComponent(settings.ui, isDirectory: true)
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
@@ -212,6 +217,49 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, WKNavigationDel
         alert.accessoryView = input
         alert.addButton(withTitle: "OK"); alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window!) { completionHandler($0 == .alertFirstButtonReturn ? input.stringValue : nil) }
+    }
+}
+
+private final class RemoteServerPicker: NSView, NSComboBoxDelegate {
+    let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 480, height: 24))
+    private let choices = NSComboBox(frame: NSRect(x: 0, y: 32, width: 480, height: 26))
+    private var sessions: [R2AgentSession] = []
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 480, height: 58))
+        choices.isEditable = false
+        choices.addItem(withObjectValue: "Custom URL")
+        choices.selectItem(at: 0)
+        choices.stringValue = "Custom URL"
+        choices.delegate = self
+        input.placeholderString = "http://server:9090/"
+        addSubview(choices)
+        addSubview(input)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func addSessions(_ sessions: [R2AgentSession]) {
+        self.sessions = sessions
+        choices.addItems(withObjectValues: sessions.map(\.label))
+    }
+
+    var selectedSession: R2AgentSession? {
+        let index = choices.indexOfSelectedItem - 1
+        return sessions.indices.contains(index) ? sessions[index] : nil
+    }
+
+    func comboBoxSelectionDidChange(_ notification: Notification) {
+        input.isEnabled = selectedSession == nil
+        if input.isEnabled { window?.makeFirstResponder(input) }
+    }
+
+    var customURL: URL? {
+        let address = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: address), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty,
+              url.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        return url
     }
 }
 
@@ -290,20 +338,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard parent?.attachedSheet == nil else { return }
         let alert = NSAlert()
         alert.messageText = "Open Remote Server"
-        alert.informativeText = "Enter the URL of a running radare2 web server."
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 480, height: 24))
-        input.placeholderString = "http://server:9090/"
-        alert.accessoryView = input
+        alert.informativeText = "Choose a local radare2 session or enter a server URL."
+        let picker = RemoteServerPicker()
+        alert.accessoryView = picker
         alert.addButton(withTitle: "Connect")
         alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = input
+        alert.window.initialFirstResponder = picker.input
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak picker] in
+            let sessions = R2AgentSession.list()
+            RunLoop.main.perform(inModes: [.default, .modalPanel]) { [weak picker] in
+                picker?.addSessions(sessions)
+            }
+        }
 
         present(alert, on: parent) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self = self else { return }
-            let address = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let url = URL(string: address), let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty,
-                  url.port.map({ (1...65535).contains($0) }) ?? true else {
+            let url: URL?
+            if let session = picker.selectedSession {
+                url = self.windows.lazy.compactMap { $0.localWebURL(matching: session.url) }.first ?? session.url
+            } else {
+                url = picker.customURL
+            }
+            guard let url = url else {
                 let error = NSAlert()
                 error.messageText = "Invalid Server URL"
                 error.informativeText = "Enter a complete URL beginning with http:// or https://."

@@ -8,14 +8,10 @@ struct Settings {
 
     init() throws {
         let env = ProcessInfo.processInfo.environment
-        let binary = env["R2"] ?? "r2"
-        let paths = (env["PATH"] ?? "").components(separatedBy: ":")
-            + ["/opt/homebrew/bin", "/usr/local/bin", NSHomeDirectory() + "/.local/bin", "/usr/bin"]
-        guard let path = (binary.contains("/") ? [binary] : paths.map { $0 + "/" + binary })
-            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+        guard let executable = findExecutable(env["R2"] ?? "r2") else {
             throw SessionError.message("Cannot find radare2. Install r2 or set R2 to its executable path.")
         }
-        executable = URL(fileURLWithPath: path)
+        self.executable = executable
         ui = env["R2_WEBUI_UI"] ?? "t"
         guard !ui.isEmpty, ui.utf8.allSatisfy({
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
@@ -47,8 +43,63 @@ struct Settings {
     }
 }
 
+private func findExecutable(_ binary: String) -> URL? {
+    let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy: ":")
+        + ["/opt/homebrew/bin", "/usr/local/bin", NSHomeDirectory() + "/.local/bin", "/usr/bin"]
+    let candidates = binary.contains("/") ? [binary] : paths.map { $0 + "/" + binary }
+    let path = candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    return path.map { URL(fileURLWithPath: $0) }
+}
+
 private func executableURL() -> URL {
     URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.deletingLastPathComponent()
+}
+
+struct R2AgentSession {
+    let label: String
+    let url: URL
+
+    static func list() -> [R2AgentSession] {
+        guard let executable = findExecutable("r2agent") else { return [] }
+        let output = Pipe()
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = ["-Lj"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return [] }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let records = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return [] }
+        return records.compactMap { record in
+            guard let record = record as? [String: Any], let uri = record["uri"] as? String,
+                  var address = URLComponents(string: uri), let scheme = address.scheme?.lowercased(),
+                  let host = address.host, !host.isEmpty,
+                  address.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+            switch scheme {
+            case "r2web": address.scheme = "http"
+            case "http", "https": break
+            default: return nil
+            }
+            switch host {
+            case "0.0.0.0": address.host = "127.0.0.1"
+            case "[::]": address.host = "[::1]"
+            default: break
+            }
+            let path = address.percentEncodedPath
+            if path.hasSuffix("/cmd/") { address.percentEncodedPath = String(path.dropLast(4)) }
+            else if path.hasSuffix("/cmd") { address.percentEncodedPath = String(path.dropLast(3)) }
+            else if path.isEmpty { address.percentEncodedPath = "/" }
+            guard let url = address.url, let host = url.host else { return nil }
+            let endpoint = url.port.map { "\(host):\($0)" } ?? host
+            let file = record["file"] as? String ?? ""
+            let name = file.contains("://") ? file : (file as NSString).lastPathComponent
+            let label = name.isEmpty ? endpoint : "\(endpoint) — \(name)"
+            return R2AgentSession(label: label, url: url)
+        }.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+    }
 }
 
 enum SessionError: LocalizedError {
