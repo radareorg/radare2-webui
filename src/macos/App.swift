@@ -40,37 +40,38 @@ final class FileDropWebView: WKWebView {
 }
 
 final class BrowserWindow: NSWindowController, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
-    private let session = R2Session()
+    private enum Source {
+        case local(R2Session, Settings)
+        case remote(URL)
+
+        var url: URL {
+            switch self {
+            case .local(let session, _): return URL(string: "http://127.0.0.1:\(session.port)/")!
+            case .remote(let url): return url
+            }
+        }
+
+        var defaultUI: String? {
+            switch self {
+            case .local(_, let settings): return settings.ui
+            case .remote(let url): return url.path.split(separator: "/").first.map(String.init)
+            }
+        }
+    }
+
+    private let source: Source
     let web: FileDropWebView = {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         return FileDropWebView(frame: .zero, configuration: configuration)
     }()
-    private let settings: Settings
     private var theme = "default"
     var onClose: (() -> Void)?
 
-    init(file: String, settings: Settings) throws {
-        self.settings = settings
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
-        super.init(window: window)
-        window.title = "\(file == "-" ? "Untitled" : (file as NSString).lastPathComponent) — radare2"
-        window.delegate = self
-        window.center()
-        window.isReleasedWhenClosed = false
-        window.tabbingIdentifier = "org.radare.r2webui"
-        window.tabbingMode = .automatic
-        window.collectionBehavior.insert(.fullScreenPrimary)
-        updateTitlebar(for: settings.ui)
-        window.contentView = web
-        web.registerForDraggedTypes([.fileURL])
-        web.onFileDrop = { [weak window] url in
-            (NSApp.delegate as? AppDelegate)?.showOpenDialog(initialURL: url, parent: window)
-        }
-        web.navigationDelegate = self
-        web.uiDelegate = self
+    convenience init(file: String, settings: Settings) throws {
+        let session = R2Session()
+        let title = file == "-" ? "Untitled" : (file as NSString).lastPathComponent
+        self.init(title: title, source: .local(session, settings))
         session.onReady = { [weak self] url in
             self?.web.load(URLRequest(url: url))
         }
@@ -84,6 +85,36 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, WKNavigationDel
         try session.start(file: file, settings: settings)
     }
 
+    convenience init(remoteURL: URL) {
+        let host = remoteURL.host ?? "Remote Server"
+        let title = remoteURL.port.map { "\(host):\($0)" } ?? host
+        self.init(title: title, source: .remote(remoteURL))
+        web.load(URLRequest(url: remoteURL))
+    }
+
+    private init(title: String, source: Source) {
+        self.source = source
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        super.init(window: window)
+        window.title = "\(title) — radare2"
+        window.delegate = self
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.tabbingIdentifier = "org.radare.r2webui"
+        window.tabbingMode = .automatic
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        updateTitlebar(for: source.defaultUI)
+        window.contentView = web
+        web.registerForDraggedTypes([.fileURL])
+        web.onFileDrop = { [weak window] url in
+            (NSApp.delegate as? AppDelegate)?.showOpenDialog(initialURL: url, parent: window)
+        }
+        web.navigationDelegate = self
+        web.uiDelegate = self
+    }
+
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     func reloadPage() { web.reload() }
     func changeZoom(_ factor: Double) { web.pageZoom = min(5, max(0.25, web.pageZoom * factor)) }
@@ -93,28 +124,29 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, WKNavigationDel
         alert.messageText = "Open URL"
         alert.informativeText = "Enter a URL on this tab’s radare2 server."
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 480, height: 24))
-        input.stringValue = web.url?.absoluteString ?? "http://127.0.0.1:\(session.port)/"
+        input.stringValue = (web.url ?? source.url).absoluteString
         alert.accessoryView = input
         alert.addButton(withTitle: "Open"); alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window!) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self = self,
-                  let url = URL(string: input.stringValue), url.scheme == "http",
-                  url.host == "127.0.0.1", url.port == Int(self.session.port) else { return }
+                  let url = URL(string: input.stringValue), self.isSameServer(url) else { return }
             self.web.load(URLRequest(url: url))
         }
     }
     func changeUI(_ ui: String) {
-        if let root = settings.root, !FileManager.default.fileExists(atPath: root + "/" + ui + "/index.html") {
+        if case .local(_, let settings) = source, let root = settings.root,
+           !FileManager.default.fileExists(atPath: root + "/" + ui + "/index.html") {
             let alert = NSAlert()
             alert.messageText = "Web UI is not installed"
             alert.informativeText = "Build the \(ui) web UI and rebuild this app, or set R2_WEBUI_ROOT to a directory containing it."
             alert.beginSheetModal(for: window!)
             return
         }
+        guard let url = URL(string: "/\(ui)/", relativeTo: source.url)?.absoluteURL else { return }
         updateTitlebar(for: ui)
-        web.load(URLRequest(url: URL(string: "http://127.0.0.1:\(session.port)/\(ui)/")!))
+        web.load(URLRequest(url: url))
     }
-    private func updateTitlebar(for ui: String) {
+    private func updateTitlebar(for ui: String?) {
         let dark = ui == "t"
         window?.titlebarAppearsTransparent = true
         window?.backgroundColor = dark ? .black : .white
@@ -132,10 +164,12 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, WKNavigationDel
         let literal = String(data: try! JSONSerialization.data(withJSONObject: css, options: [.fragmentsAllowed]), encoding: .utf8)!
         web.evaluateJavaScript("var s=document.getElementById('r2-native-theme');if(!s){s=document.createElement('style');s.id='r2-native-theme';document.head.appendChild(s)}s.textContent=\(literal)")
     }
-    func windowWillClose(_ notification: Notification) { session.stop(); onClose?() }
-    func stop() { session.stop() }
+    func windowWillClose(_ notification: Notification) { stop(); onClose?() }
+    func stop() {
+        if case .local(let session, _) = source { session.stop() }
+    }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        let ui = webView.url?.path.split(separator: "/").first.map(String.init) ?? settings.ui
+        let ui = webView.url?.path.split(separator: "/").first.map(String.init) ?? source.defaultUI
         updateTitlebar(for: ui)
         applyTheme()
     }
@@ -144,11 +178,18 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, WKNavigationDel
         let alert = NSAlert(error: error); alert.beginSheetModal(for: window!)
     }
 
+    private func isSameServer(_ url: URL) -> Bool {
+        let server = source.url
+        guard let scheme = url.scheme?.lowercased(), scheme == server.scheme?.lowercased(),
+              url.host?.lowercased() == server.host?.lowercased() else { return false }
+        let defaultPort = scheme == "https" ? 443 : 80
+        return (url.port ?? defaultPort) == (server.port ?? defaultPort)
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        let url = navigationAction.request.url
-        let local = url?.scheme == "http" && url?.host == "127.0.0.1" && url?.port == Int(session.port)
-        decisionHandler(local || url?.absoluteString == "about:blank" ? .allow : .cancel)
+        guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
+        decisionHandler(isSameServer(url) || url.absoluteString == "about:blank" ? .allow : .cancel)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
@@ -189,6 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         fileMenu.addItem(withTitle: "New Window", action: #selector(newWindow(_:)), keyEquivalent: "n")
         fileMenu.addItem(withTitle: "Open…", action: #selector(openFile(_:)), keyEquivalent: "o")
         fileMenu.addItem(withTitle: "Open in New Tab…", action: #selector(openInTab(_:)), keyEquivalent: "t")
+        fileMenu.addItem(withTitle: "Open Remote Server…", action: #selector(openRemoteServer(_:)), keyEquivalent: "O")
         fileMenu.addItem(withTitle: "Close Tab", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let fileItem = NSMenuItem(); fileItem.submenu = fileMenu; menu.addItem(fileItem)
         let editMenu = NSMenu(title: "Edit")
@@ -241,6 +283,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openInTab(_ sender: Any?) {
         showOpenDialog(parent: selected?.window)
+    }
+
+    @objc func openRemoteServer(_ sender: Any?) {
+        let parent = selected?.window
+        guard parent?.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Open Remote Server"
+        alert.informativeText = "Enter the URL of a running radare2 web server."
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 480, height: 24))
+        input.placeholderString = "http://server:9090/"
+        alert.accessoryView = input
+        alert.addButton(withTitle: "Connect")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = input
+
+        present(alert, on: parent) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self = self else { return }
+            let address = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: address), let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty,
+                  url.port.map({ (1...65535).contains($0) }) ?? true else {
+                let error = NSAlert()
+                error.messageText = "Invalid Server URL"
+                error.informativeText = "Enter a complete URL beginning with http:// or https://."
+                self.present(error, on: parent)
+                return
+            }
+            self.show(BrowserWindow(remoteURL: url), inTabOf: parent)
+        }
+    }
+
+    private func present(_ alert: NSAlert, on parent: NSWindow?,
+                         completion: ((NSApplication.ModalResponse) -> Void)? = nil) {
+        if let parent = parent {
+            alert.beginSheetModal(for: parent, completionHandler: completion)
+        } else {
+            let response = alert.runModal()
+            completion?(response)
+        }
     }
 
     func showOpenDialog(initialURL: URL? = nil, parent: NSWindow?, openInTab: Bool = true) {
@@ -321,24 +402,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func open(_ path: String?, inTabOf parent: NSWindow? = nil) {
         do {
             let file = path.map { URL(fileURLWithPath: $0).standardizedFileURL.path } ?? "-"
-            let previous = selected?.window
-            let controller = try BrowserWindow(file: file, settings: Settings())
-            controller.onClose = { [weak self, weak controller] in
-                guard let self = self else { return }
-                self.windows.removeAll { $0 === controller }
-                self.updateWindowMenu()
-            }
-            windows.append(controller)
-            if let parent = parent, windows.contains(where: { $0.window === parent }) {
-                parent.addTabbedWindow(controller.window!, ordered: .above)
-            } else if let previous = previous {
-                controller.window?.setFrameTopLeftPoint(NSPoint(x: previous.frame.minX + 24, y: previous.frame.maxY - 24))
-            }
-            controller.showWindow(nil)
-            updateWindowMenu()
+            show(try BrowserWindow(file: file, settings: Settings()), inTabOf: parent)
         } catch {
             let alert = NSAlert(error: error); alert.runModal()
         }
+    }
+
+    private func show(_ controller: BrowserWindow, inTabOf parent: NSWindow?) {
+        let previous = selected?.window
+        controller.onClose = { [weak self, weak controller] in
+            guard let self = self else { return }
+            self.windows.removeAll { $0 === controller }
+            self.updateWindowMenu()
+        }
+        windows.append(controller)
+        if let parent = parent, windows.contains(where: { $0.window === parent }) {
+            parent.addTabbedWindow(controller.window!, ordered: .above)
+        } else if let previous = previous {
+            controller.window?.setFrameTopLeftPoint(NSPoint(x: previous.frame.minX + 24, y: previous.frame.maxY - 24))
+        }
+        controller.showWindow(nil)
+        updateWindowMenu()
     }
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
         filenames.forEach { open($0, inTabOf: selected?.window) }; sender.reply(toOpenOrPrint: .success)
