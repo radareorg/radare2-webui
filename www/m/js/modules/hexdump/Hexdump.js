@@ -106,7 +106,7 @@ export class Hexdump extends RadareInfiniteBlock {
 		this.refreshInitialOffset();
 
 		if (typeof this.nav !== 'undefined') {
-			this.nav.reset();
+			this.nav.providerWorker.terminate();
 		}
 
 		this.container.replug(container);
@@ -140,8 +140,11 @@ export class Hexdump extends RadareInfiniteBlock {
 	 * Sequence to draw the whole UI
 	 */
 	draw() {
+		const scrolling = this.infiniteScrolling;
+		scrolling.pause();
 		this.drawControls(this.container.getControls());
-		this.drawContent(this.container.getBody(), () => {
+		this.drawContent(this.container.getBody(), atStart => {
+			scrolling.resume(atStart);
 			this.colorizeFlag();
 		});
 	}
@@ -288,9 +291,10 @@ export class Hexdump extends RadareInfiniteBlock {
 	drawContent(dom, callback) {
 		dom.innerHTML = '';
 
-		this.listContent = document.createElement('ul');
-		this.listContent.className = 'listContent';
-		dom.appendChild(this.listContent);
+		const list = document.createElement('ul');
+		list.className = 'listContent';
+		this.listContent = list;
+		dom.appendChild(list);
 
 		this.listContent.addEventListener('contextmenu', (evt) => {
 			if (typeof this.currentSelection === 'undefined' ||
@@ -316,36 +320,32 @@ export class Hexdump extends RadareInfiniteBlock {
 			this.contextMenuOpen = !this.contextMenuOpen;
 		});
 
-		this.nav.get(NavigatorDirection.CURRENT, (chunk) => {
-			this.curChunk = chunk;
-		});
-
-		this.nav.get(NavigatorDirection.BEFORE, (chunk) => {
-			this.isTopMax = chunk.offset === 0;
-			this.drawChunk(chunk);
-			this.firstElement = this.drawChunk(this.getCurChunk());
-		});
-
-		this.nav.get(NavigatorDirection.AFTER, (chunk) => {
-			this.drawChunk(chunk);
-			this.content.scrollTop = 0;
-			this.content.scrollTop = this.getFirstElement().getBoundingClientRect().top;
-
-			// Everything has been drawn, maybe we should do something more
-			if (typeof callback !== 'undefined') {
-				callback();
-			}
-		});
+		const chunks = new Map();
+		for (const direction of [NavigatorDirection.CURRENT, NavigatorDirection.BEFORE, NavigatorDirection.AFTER]) {
+			this.nav.get(direction, chunk => {
+				if (this.listContent !== list || this.content !== dom) {
+					return;
+				}
+				chunks.set(direction, chunk);
+				if (chunks.size !== 3) {
+					return;
+				}
+				const before = chunks.get(NavigatorDirection.BEFORE);
+				this.drawChunk(before);
+				const first = this.drawChunk(chunks.get(NavigatorDirection.CURRENT));
+				this.drawChunk(chunks.get(NavigatorDirection.AFTER));
+				if (first) {
+					dom.scrollTop = first.getBoundingClientRect().top - dom.getBoundingClientRect().top;
+				}
+				callback(before.offset <= 0);
+			});
+		}
 	}
 
 	/**
 	 * Draw a chunk before or after the current content
 	 */
 	drawChunk(chunk, where) {
-		if (chunk.offset === 0 && chunk.hex.length === 0) {
-			return this.firstElement;
-		}
-
 		var drawMethod;
 		var size;
 		if (this.hexLength === -1) {
@@ -362,6 +362,7 @@ export class Hexdump extends RadareInfiniteBlock {
 		var lines = [];
 		var firstElement;
 		var i;
+		const start = Math.max(0, chunk.offset);
 		for (var x = 0 ; x < chunk.hex.length ; x++) {
 			const line = document.createElement('li');
 			line.className = 'block' + chunk.offset;
@@ -379,8 +380,8 @@ export class Hexdump extends RadareInfiniteBlock {
 			line.addEventListener('mousedown', (evt) => { this.currentLine = line; });
 
 			line.offset = {};
-			line.offset.start = chunk.offset + (this.nbColumns * i);
-			line.offset.end = line.offset.start + (this.nbColumns - 1);
+			line.offset.start = start + (this.nbColumns * i);
+			line.offset.end = line.offset.start + chunk.hex[i].length - 1;
 
 			var offset = document.createElement('ul');
 			var hexpairs = document.createElement('ul');
@@ -390,7 +391,7 @@ export class Hexdump extends RadareInfiniteBlock {
 
 			var offsetEl = document.createElement('li');
 			offset.appendChild(offsetEl);
-			const hex = int2fixedHex(chunk.offset + (i * this.nbColumns), 8);
+			const hex = int2fixedHex(line.offset.start, 8);
 			const offsetElA = document.createElement('a');
 			offsetElA.textContent = hex;
 			applySeek(offsetElA);
@@ -408,7 +409,7 @@ export class Hexdump extends RadareInfiniteBlock {
 
 			drawMethod.apply(
 				this,
-				[hexpairs, asciis, chunk.hex[i], chunk.ascii[i], chunk.modified, chunk.offset + (this.nbColumns * i), size]
+				[hexpairs, asciis, chunk.hex[i], chunk.ascii[i], chunk.modified, line.offset.start, size]
 			);
 
 			if (typeof firstElement === 'undefined') {
@@ -421,43 +422,29 @@ export class Hexdump extends RadareInfiniteBlock {
 		return firstElement;
 	}
 
-	/**
-	 * Trigerred by scrolling, determine and add content at the right place
-	 */
-	infiniteDrawingContent(where, pos, endCallback) {
-		this.nav.get(where, (chunk) => {
-			if (where === NavigatorDirection.BEFORE) {
-				this.isTopMax = chunk.offset === 0;
-			} else {
-				if (this.isTopMax) {
-					this.nav.get(NavigatorDirection.BEFORE, (chunk) => {
-						if (chunk.offset > 0) {
-							this.isTopMax = false;
-						}
-					});
+	/** Shift the window while keeping retained rows at their current screen position. */
+	infiniteDrawingContent(where, endCallback) {
+		const {nav, content, listContent: list} = this;
+		const forward = where === NavigatorDirection.AFTER;
+		nav.get(-where, outgoing => {
+			nav.go(where);
+			nav.get(where, chunk => {
+				if (this.listContent !== list || this.content !== content) {
+					return;
 				}
-			}
-
-			if (chunk.offset === 0 && chunk.hex.length === 0) {
-				return;
-			}
-
-			var removing;
-			if (where === NavigatorDirection.BEFORE) {
-				removing = this.listContent.lastChild.className;
-			} else {
-				removing = this.listContent.firstChild.className;
-			}
-			var elements = Array.prototype.slice.call(document.getElementsByClassName(removing));
-			for (var i = 0 ; i < elements.length ; i++) {
-				elements[i].parentNode.removeChild(elements[i]);
-			}
-
-			this.drawChunk(chunk, where);
-			this.content.scrollTop = pos;
-			this.colorizeFlag(true);
-
-			endCallback(this.isTopMax); // pauseScrollEvent = false
+				const rows = Array.from(list.getElementsByClassName('block' + outgoing.offset));
+				const anchor = forward && rows.length ? rows.at(-1).nextElementSibling : list.firstElementChild;
+				const top = anchor?.getBoundingClientRect().top;
+				for (const row of rows) {
+					row.remove();
+				}
+				this.drawChunk(chunk, where);
+				if (anchor) {
+					content.scrollTop += anchor.getBoundingClientRect().top - top;
+				}
+				endCallback(forward ? nav.currentOffset <= nav.gap : chunk.offset <= 0);
+				this.colorizeFlag(true);
+			});
 		});
 	}
 
@@ -478,7 +465,8 @@ export class Hexdump extends RadareInfiniteBlock {
 	 * Generic method to draw words of any size
 	 */
 	drawWords_(hexpairs, asciis, pairs, chars, modifications, offset, size) {
-		var words = this.pairs2words(pairs, size);
+		const wholeBytes = pairs.length - pairs.length % size;
+		const words = this.pairs2words(pairs.slice(0, wholeBytes), size);
 		hexpairs.classList.add('words');
 
 		for (var x = 0 ; x < pairs.length ; x++) {
@@ -505,6 +493,11 @@ export class Hexdump extends RadareInfiniteBlock {
 			}
 			hexpairEl.appendChild(contentNode);
 			hexpairs.appendChild(hexpairEl);
+		}
+		for (const pair of pairs.slice(wholeBytes)) {
+			const byte = document.createElement('li');
+			byte.textContent = pair;
+			hexpairs.appendChild(byte);
 		}
 	}
 

@@ -24,8 +24,7 @@ export class Disassembly extends RadareInfiniteBlock {
 
 		this.drawContextualMenu();
 		this.drawAnalysisDialog();
-		// 5% (default is 20%) : dynamic sized content, re-drawn
-		this.defineInfiniteParams(0.05);
+		this.defineInfiniteParams();
 
 		this.container.pause('Crunching some data...');
 		this.nav.crunchingData(function() {
@@ -69,30 +68,32 @@ export class Disassembly extends RadareInfiniteBlock {
 
 	resetContainer(container) {
 		// TODO: cache, faster
+		this.nav.providerWorker.terminate();
 		this.container.replug(container);
 		this.container.reset();
 		this.refreshInitialOffset();
-		this.defineInfiniteParams(0.05);
+		this.defineInfiniteParams();
 	}
 
 	/**
 	 * Gather data and set event to configure infinite scrolling
 	 */
-	defineInfiniteParams(trigger) {
-		super.defineInfiniteParams(trigger);
+	defineInfiniteParams() {
+		super.defineInfiniteParams();
 		this.nav = new DisassemblyNavigator(this.howManyLines, this.initialOffset);
 	}
 
 	draw(callback) {
-		var _this = this;
+		const scrolling = this.infiniteScrolling;
+		scrolling.pause();
 		this.drawControls(this.container.getControls());
-		this.container.drawBody(function(element) {
-			_this.drawContent(element, function() {
-				_this.replaceScrollPosition(_this.nav.currentOffset);
-				if (typeof callback !== 'undefined') {
-					callback();
-				}
-			});
+		this.drawContent((body, content, atStart) => {
+			body.replaceChildren(content);
+			this.replaceScrollPosition(this.nav.currentOffset);
+			scrolling.resume(atStart);
+			if (callback) {
+				callback();
+			}
 		});
 	}
 
@@ -266,10 +267,6 @@ export class Disassembly extends RadareInfiniteBlock {
 		componentHandler.upgradeDom();
 	}
 
-	extractOffset_(str) {
-		return parseInt(str.slice(5));
-	}
-
 	getCurrentOffset() {
 		return this.currentOffset;
 	}
@@ -315,39 +312,26 @@ export class Disassembly extends RadareInfiniteBlock {
 		this.drawContextualMenu(!isUndefined);
 	}
 
-	getPresentBlock() {
-		var blocks = [];
-		var bodyChildren = this.container.getBody();
-		for (var i = 0 ; i < bodyChildren.length ; i++) {
-			blocks.push(this.extractOffset_(bodyChildren[i].className));
-		}
-		return blocks;
-	}
-
-	drawContent(dom, callback) {
-		var _this = this;
-
-		var list = this.nav.getShownOffset();
-		var isTopMax = (list[0] === 0);
-
-		// If we are already at top
-		this.isTopMax = isTopMax;
-
-		// reset container
-		this.container.getBody().innerHTML = '';
-
-		for (var i = 0 ; i < list.length ; i++) {
-			var domAnchor = document.createElement('span');
-			this.container.getBody().appendChild(domAnchor);
-			this.nav.get(list[i].offset, list[i].size, function(anchor, last) {
-				return function(chunk) {
-					_this.drawChunk(chunk, anchor);
-
-					if (last && typeof callback !== 'undefined') {
-						callback();
-					}
-				};
-			}(domAnchor, (i === list.length - 1)));
+	drawContent(callback) {
+		const body = this.container.getBody();
+		const list = this.nav.getShownOffset();
+		// Keep the current listing in place while the workers fetch its replacement.
+		const content = document.createDocumentFragment();
+		this.pendingContent = content;
+		let remaining = list.length;
+		for (const {offset, size} of list) {
+			const anchor = document.createElement('span');
+			content.appendChild(anchor);
+			this.nav.get(offset, size, chunk => {
+				if (this.pendingContent !== content || this.container.getBody() !== body) {
+					return;
+				}
+				this.drawChunk(chunk, anchor);
+				if (--remaining === 0) {
+					this.pendingContent = null;
+					callback(body, content, list[0].offset === 0);
+				}
+			});
 		}
 	}
 
@@ -368,6 +352,9 @@ export class Disassembly extends RadareInfiniteBlock {
 		for (var i = 0 ; i < spans.length; i++) {
 			if (spans[i].tagName === 'SPAN') {
 				if (spans[i].className.indexOf('offset') !== -1) {
+					if (Number(spans[i].id) === this.initialOffset) {
+						spans[i].classList.add('currentOffset');
+					}
 					spans[i].addEventListener('click', (evt) => {
 						if (evt.target.closest('a') || window.getSelection().toString()) return;
 						const selected = this.container.getBody().querySelector('.selected-instruction');
@@ -394,23 +381,18 @@ export class Disassembly extends RadareInfiniteBlock {
 				}
 			}
 		}
-
-		// Highligh current offset (seek)
-		var curElem = document.getElementById(this.nav.getSeekOffset());
-		if (curElem !== null) {
-			curElem.classList.add('currentOffset');
-		}
-
-		return document.getElementById(domAnchor);
 	}
 
-	infiniteDrawingContent(where, pos, endCallback) {
-		var _this = this;
-		var firstVisibleOffset = this.firstVisibleOffset();
-		this.drawContent(this.container.getBody(), function() {
-			_this.replaceScrollPosition(firstVisibleOffset);
-			endCallback();
-		}); // TODO Add stop scroll
+	infiniteDrawingContent(where, endCallback) {
+		this.nav.go(where);
+		this.drawContent((body, content, atStart) => {
+			const anchor = this.firstVisibleInstruction(body);
+			body.replaceChildren(content);
+			if (anchor) {
+				this.replaceScrollPosition(anchor.offset, anchor.top);
+			}
+			endCallback(atStart);
+		});
 	}
 
 	drawControls(dom) {
@@ -503,78 +485,33 @@ export class Disassembly extends RadareInfiniteBlock {
 		this.analysisDialog.showModal();
 	}
 
-	/**
-	 * We want to know the first offset currently visible at the moment
-	 * when the user ask for more data by scrolling
-	 */
-	firstVisibleOffset() {
-		// Part of the container already scrolled
-		var hiddenContainerPart = this.container.getBody().scrollTop;
-		if (hiddenContainerPart === 0) {
-			return;
-		}
-
-		// We want to isolate the chunk that it's visible on the first line visible
-		var curSum = 0;
-		var elements = this.container.getBody().children;
-		var selectedChunk = elements[0];
-		for (var i = 1 ; i < elements.length ; i++) {
-			var height = elements[i].getBoundingClientRect().height;
-			curSum += height;
-			// When the current container start in the visible zone
-			// we know it's occurs in the previous, we abort here
-			if (curSum > hiddenContainerPart) {
-				// We restore the previous value, we need it
-				curSum -= height;
-				break;
+	firstVisibleInstruction(body) {
+		const top = body.getBoundingClientRect().top;
+		for (const instruction of body.querySelectorAll('.offset[id]')) {
+			const rect = instruction.getBoundingClientRect();
+			if (rect.bottom > top) {
+				return {offset: Number(instruction.id), top: rect.top - top};
 			}
-			selectedChunk = elements[i];
 		}
-
-		// Then, we want to guess approximately which offset was that line
-		var visibleSpace = curSum - hiddenContainerPart;
-		var hiddenSpace = selectedChunk.getBoundingClientRect().height - visibleSpace;
-
-		var offsetRelatedToThatChunk = this.extractOffset_(selectedChunk.children[0].id);
-
-		var guessedOffset = offsetRelatedToThatChunk + Math.ceil(hiddenSpace / this.lineHeight);
-
-		return guessedOffset;
 	}
 
-	/**
-	 * We know the last approx. visible offset from firstVisibleOffset
-	 * we want to adjust the current view to set this same offset on
-	 * a near position.
-	 */
-	replaceScrollPosition(offset) {
-		//console.log(offset.toString(16));
-		if (typeof offset === 'undefined') {
-			return;
+	replaceScrollPosition(offset, top = 0) {
+		const body = this.container.getBody();
+		let closest;
+		let distance = Infinity;
+		for (const instruction of body.querySelectorAll('.offset[id]')) {
+			const difference = Math.abs(Number(instruction.id) - offset);
+			if (difference < distance) {
+				closest = instruction;
+				distance = difference;
+				if (difference === 0) {
+					break;
+				}
+			}
 		}
-
-		// We select the chunk where the offset belongs
-		var position = this.nav.getChunkPositionFor(offset);
-		if (position === -1) {
-			console.log('Chunk position from offset not found');
-			return;
+		if (closest) {
+			body.scrollTop += closest.getBoundingClientRect().top - body.getBoundingClientRect().top - top;
 		}
-
-		var chunk = this.container.getBody().children[position];
-
-		var firstEligibleElement = 0;
-		while (typeof chunk.children[firstEligibleElement].id === 'undefined') {
-			firstEligibleElement++;
-		}
-		var blockOffset = this.extractOffset_(chunk.children[firstEligibleElement].id);
-		var startFromTop = chunk.offsetTop;
-		var chunkHeight = chunk.getBoundingClientRect().height;
-
-		var progression = (offset - blockOffset) / this.nav.getSize(blockOffset);
-		var adjustment = Math.floor(progression * chunkHeight);
-		var requiredScroll = startFromTop + adjustment;
-
-		this.container.getBody().scrollTop = requiredScroll;
 	}
 
 	drawContextualMenu(enableAoj) {

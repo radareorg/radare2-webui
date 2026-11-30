@@ -1,57 +1,52 @@
-/**
- * domTarget must have a "measurable" height
- * limit, when there is less than {limit}% available to scroll
- * we call the associated event
- */
 export class InfiniteScrolling {
-
-	constructor(domTarget, howManyScreens, limit) {
+	constructor(domTarget, limit) {
 		this.domTarget = domTarget;
 		this.limit = limit;
-		this.howManyScreens = howManyScreens;
-		this.screenProportion = 1.0 / this.howManyScreens;
-		this.pauseScrollEvent = false;
-		this.prevScroll = 0.;
-
-		var _this = this;
-		this.domTarget.addEventListener('scroll', function(e) {
-			_this.scrollEvent_(e);
-		});
+		this.resume();
+		domTarget.addEventListener('scroll', () => this.onScroll());
 	}
 
-	setTopEvent(fct) {
-		this.ontop = fct;
+	setTopEvent(callback) {
+		this.ontop = callback;
 	}
 
-	setBottomEvent(fct) {
-		this.onbottom = fct;
+	setBottomEvent(callback) {
+		this.onbottom = callback;
 	}
 
-	scrollEvent_(e) {
-		var _this = this;
-		if (this.pauseScrollEvent) {
+	position() {
+		const {scrollHeight, clientHeight, scrollTop} = this.domTarget;
+		const range = scrollHeight - clientHeight;
+		return range > 0 ? Math.max(0, Math.min(1, scrollTop / range)) : 0;
+	}
+
+	pause() {
+		this.paused = true;
+	}
+
+	resume(isTopMax = this.isTopMax) {
+		this.isTopMax = isTopMax;
+		this.prevScroll = this.position();
+		this.paused = false;
+	}
+
+	onScroll() {
+		if (this.paused) {
 			return;
 		}
+		const position = this.position();
+		const previous = this.prevScroll;
+		this.prevScroll = position;
 
-		var height = e.target.scrollHeight - e.target.offsetHeight;
-		var p = e.target.scrollTop  / height;
-
-		if (!this.isTopMax && p < this.limit && this.prevScroll > p) {
-			this.pauseScrollEvent = true;
-			var pos = Math.floor(((this.limit + (p - this.limit)) + this.screenProportion) * height);
-			this.ontop(pos, function(isTopMax) {
-				_this.pauseScrollEvent = false;
-			});
+		let load;
+		if (!this.isTopMax && position < this.limit && position < previous) {
+			load = this.ontop;
+		} else if (position > 1 - this.limit && position > previous) {
+			load = this.onbottom;
 		}
-
-		if (p > (1 - this.limit) && this.prevScroll < p) {
-			this.pauseScrollEvent = true;
-			var pos = Math.floor((((1 - this.limit) + (p - (1 - this.limit))) - this.screenProportion) * height);
-			this.onbottom(pos, function(isTopMax) {
-				_this.pauseScrollEvent = false;
-			});
+		if (load) {
+			this.pause();
+			load(isTopMax => this.resume(isTopMax));
 		}
-
-		this.prevScroll = p;
 	}
 }

@@ -10,5 +10,7 @@
 	top:50px;
 	width:100%;
 	overflow:auto;
+	overscroll-behavior: none;
+	overflow-anchor: none;
 	background:inherit;
 }

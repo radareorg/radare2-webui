@@ -15,6 +15,7 @@
 .rwidget {
 	height:100%;
 	overflow:auto;
+	overscroll-behavior: none;
 	box-sizing: border-box;
 }
 

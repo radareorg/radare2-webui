@@ -202,26 +202,6 @@ export class DisassemblyNavigator extends BlockNavigator {
 		return this.currentlyShown;
 	}
 
-	getSize(offset) {
-		for (var i = 0 ; i < this.currentlyShown.length ; i++) {
-			if (this.currentlyShown[i].offset === offset) {
-				return this.currentlyShown[i].size;
-			}
-		}
-		return -1;
-	}
-
-	getChunkPositionFor(offset) {
-		for (var i = 0 ; i < this.currentlyShown.length ; i++) {
-			if (offset >= this.currentlyShown[i].offset &&
-				offset < this.currentlyShown[i].offset + this.currentlyShown[i].size) {
-				return i;
-			}
-		}
-
-		return -1;
-	}
-
 	get(offset, size, callback) {
 		// TODO: retrieve data (async) and call
 		var item;
@@ -259,7 +239,8 @@ export class DisassemblyNavigator extends BlockNavigator {
 	}
 
 	go(dir) {
-		this.currentOffset = Math.max(0, this.currentOffset + dir * (this.howManyLines * 2));
+		const center = Math.max(this.gap, this.currentOffset);
+		this.currentOffset = Math.max(0, center + dir * this.gap);
 		this.populateFrom(this.currentOffset);
 	}
 
@@ -268,10 +249,6 @@ export class DisassemblyNavigator extends BlockNavigator {
 		r2.cmd('s', function(offset) {
 			_this.currentOffset = parseInt(offset, 16);
 		});
-	}
-
-	getSeekOffset() {
-		return this.currentOffset;
 	}
 
 }

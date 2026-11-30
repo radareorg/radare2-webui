@@ -17,6 +17,9 @@
 html, body, button, input, select, textarea, .mdl-button, .mdl-data-table {
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
+html, body {
+  overscroll-behavior: none;
+}
 .demo-avatar {
   width: 48px;
   height: 48px;
