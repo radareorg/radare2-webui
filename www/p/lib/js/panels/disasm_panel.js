@@ -1,596 +1,274 @@
-// DISASSEMBLER PANEL
-var DisasmPanel = function() {
-	this.display = 'flat';
-	this.min = 0;
-	this.max = 0;
-	this.block = 512;
-	this.base = 'entry0';
-	this.selected = null;
-	this.selected_offset = null;
-	this.tmp_address = null;
-	this.renaming = null;
-	this.renameOldValue = '';
-	this.rbox = null;
-	this.panel = $('#disasm_tab')[0];
-	this.scroll_offset = null;
-	this.minimap = true;
-	this.instructions = [];
-	this.scrolling = false;
-};
-DisasmPanel.prototype.render = function(mode) {
+const disasmPage = 80;
+let disasmWindow = [];
+const opcodeTypes = new Map([
+	['add', 'math'], ['sub', 'math'], ['mul', 'math'], ['div', 'math'], ['mod', 'math'],
+	['xor', 'bin'], ['and', 'bin'], ['or', 'bin'], ['not', 'bin'], ['shl', 'bin'], ['shr', 'bin'],
+	['load', 'mov'], ['store', 'mov'], ['lea', 'mov'], ['ujmp', 'jmp'], ['ucall', 'call'],
+	['ill', 'invalid'], ['null', 'invalid']
+]);
+const syntaxTypes = new Set(['other', 'invalid', 'math', 'bin', 'mov', 'jmp', 'cjmp', 'call',
+	'ret', 'push', 'pop', 'nop', 'trap', 'swi', 'cmp', 'crypto']);
 
-	// r2ui.seek("$$", false);
-	$('#center_panel').unbind('click');
-	$(document).unbind('keypress');
-	$(document).unbind('click');
-	$(document).unbind('dblclick');
-	$('#center_panel').scroll(on_scroll);
-	$(document).keypress(handleKeypress);
-	$(document).click(handleClick);
-	$(document).dblclick(handleDoubleClick);
-	// Context menu for disas addresses:
-	$(document).contextmenu({
-			delegate: '.addr',
-			menu: [
-					{title: 'jump to address<kbd>g</kbd>', cmd: 'goto'},
-					{title: 'rename<kbd>n</kbd>', cmd: 'rename'},
-					{title: 'add comment<kbd>;</kbd>', cmd: 'comment'},
-					{title: 'code<kbd>c</kbd>', cmd: 'define'},
-					{title: 'undefine<kbd>u</kbd>', cmd: 'undefine'},
-					{title: 'random colors<kbd>R</kbd>', cmd: 'randomcolors'},
-					{title: 'switch disasm/graph<kbd>s</kbd>', cmd: 'switchview'}
-			],
-			preventSelect: true,
-			taphold: true,
-			preventContextMenuForPopup: true,
-			show: false,
-			position: function(event, ui) {
-				return {my: 'left+100 top-10', at: 'left bottom', of: ui.target};
-			},
-			beforeOpen: function(event, ui) {
-				var address = get_address_from_class(ui.target[0]);
-				var xrefs_to = [];
-				var xrefs_from = [];
-				var xrefto_submenu = null;
-				var xreffrom_submenu = null;
-				r2.cmd('axf @' + address, function(x) {
-					var lines = x.split('\n');
-					for (var l in lines) {
-						if (lines[l] !== '') xrefs_to[xrefs_to.length] = lines[l];
-					}
-				});
-				if (xrefs_to.length > 0) {
-					$(document).contextmenu('showEntry', 'xrefs_to', true);
-					var refs = [];
-					for (var r in xrefs_to) {
-						var addr = xrefs_to[r].split(' ')[1];
-						var type = xrefs_to[r].split(' ')[0];
-						refs[refs.length] = {title: addr + '<kbd>' + type + '</kbd>', cmd: 'jumpto_' + addr};
-					}
-					var xrefto_submenu = {title: 'xrefs to', children: refs};
-				}
-				r2.cmd('axt @' + address, function(x) {
-					var lines = x.split('\n');
-					for (var l in lines) {
-						if (lines[l] !== '') xrefs_from[xrefs_from.length] = lines[l];
-					}
-				});
-				if (xrefs_from.length > 0) {
-					$(document).contextmenu('showEntry', 'xrefs_from', true);
-					var refs = [];
-					for (var r in xrefs_from) {
-						var addr = xrefs_from[r].split(' ')[1];
-						var type = xrefs_from[r].split(' ')[0];
-						refs[refs.length] = {title: addr + '<kbd>' + type + '</kbd>', cmd: 'jumpto_' + addr};
-					}
-					var xreffrom_submenu = {title: 'xrefs from', children: refs};
-				}
-				var menu = [
-						{title: 'jump to address<kbd>g</kbd>', cmd: 'goto'},
-						{title: 'rename<kbd>n</kbd>', cmd: 'rename'},
-						{title: 'add comment<kbd>;</kbd>', cmd: 'comment'},
-						{title: 'code<kbd>c</kbd>', cmd: 'define'},
-						{title: 'undefine<kbd>u</kbd>', cmd: 'undefine'},
-						{title: 'random colors<kbd>R</kbd>', cmd: 'randomcolors'},
-						{title: 'switch disasm/graph<kbd>s</kbd>', cmd: 'switchview'}
-				];
-				if (xreffrom_submenu !== null || xrefto_submenu !== null) {
-					if (xrefto_submenu !== null) menu[menu.length] = xrefto_submenu;
-					if (xreffrom_submenu !== null) menu[menu.length] = xreffrom_submenu;
-				}
-				$(document).contextmenu('replaceMenu', menu);
+function enabled(name) {
+	const value = state.options.get(name)?.value;
+	return value === true || value === 'true';
+}
 
-				r2.cmdj('pdj 1 @' + address, function(x) {
-					if (x) {
-						if (x[0].fcn_addr == x[0].addr) {
-							$(document).contextmenu('showEntry', 'define', false);
-							$(document).contextmenu('showEntry', 'undefine', true);
-						} else {
-							$(document).contextmenu('showEntry', 'define', true);
-							$(document).contextmenu('showEntry', 'undefine', false);
-						}
-					}
-				});
+function instruction(op) {
+	const address = hex(op.addr ?? op.offset);
+	if (!address) return '';
+	const jump = hex(op.jump);
+	const pointer = hex(op.ptr);
+	const current = op.disasm ?? op.opcode ?? '';
+	const mnemonic = current.match(/^\S+/)?.[0] ?? '';
+	const operands = current.slice(mnemonic.length);
+	const type = opcodeTypes.get(op.type) || op.type;
+	const color = syntaxTypes.has(type) ? type : 'other';
+	const parts = operands.split(/(\b0x[\da-f]+\b|\b(?:sym|fcn|loc|entry|str|section|reloc)\.[\w.$:@]+)/i);
+	const target = parts.findIndex(token => jump && /^0x/.test(token) && hex(token) === jump);
+	const symbol = parts.findIndex(token => /^(?:sym|fcn|loc|entry|str|section|reloc)\./.test(token));
+	const linkIndex = target >= 0 ? target : symbol;
+	const operandHTML = parts.map((token, i) => {
+		if (i === linkIndex && (jump || pointer)) return addressButton(jump || pointer, token, jump ? 'disasm' : 'hex');
+		if (/^0x[\da-f]+$/i.test(token)) {
+			if (pointer && hex(token) === pointer) return addressButton(pointer, token, 'hex');
+			return '<span style="color:var(--syntax-num)">' + esc(token) + '</span>';
+		}
+		return esc(token);
+	}).join('');
+	const links = (enabled('asm.xrefs') ? list(op.xrefs) : []).map(ref =>
+		addressButton(hex(ref.addr ?? ref.from), String(ref.type ?? 'XREF').toUpperCase() + ' ' + hex(ref.addr ?? ref.from))).join(' ');
+	const flags = enabled('asm.flags') ? list(op.flags).join(' · ') : '';
+	const comment = op.comment ? decodeText(op.comment) : '';
+	const commentHTML = comment ? '<span class="instruction-note wrap">; ' + esc(comment) + '</span>' : '';
+	const location = enabled('asm.addr')
+		? `<button class="address-link" type="button" data-address="${address}" data-view="disasm" data-location="${address}">${address}</button>`
+		: '';
+	return (flags ? '<div class="instruction-note symbol">' + esc(flags) + '</div>' : '')
+		+ (links ? '<div class="instruction-note">' + links + '</div>' : '')
+		+ (!enabled('asm.cmt.right') ? commentHTML : '')
+		+ `<div class="instruction" data-location="${address}">${location}`
+		+ (enabled('asm.bytes') ? '<span class="ins-bytes">' + esc(op.bytes) + '</span>' : '')
+		+ `<span class="opcode"><span style="color:var(--syntax-${color})">${esc(mnemonic)}</span>${operandHTML}</span>`
+		+ (enabled('asm.cmt.right') ? commentHTML : '') + '</div>';
+}
 
-				if (ui.target.hasClass('insaddr')) {
-					$(document).contextmenu('showEntry', 'comment', true);
-					$(document).contextmenu('showEntry', 'rename', true);
-				} else {
-					$(document).contextmenu('showEntry', 'comment', false);
-					$(document).contextmenu('showEntry', 'rename', true);
-					$(document).contextmenu('showEntry', 'define', false);
-					$(document).contextmenu('showEntry', 'undefine', false);
-				}
-				if (ui.target.hasClass('reloc') || ui.target.hasClass('symbol') || ui.target.hasClass('import')) {
-					$(document).contextmenu('showEntry', 'comment', false);
-					$(document).contextmenu('showEntry', 'rename', false);
-					$(document).contextmenu('showEntry', 'define', false);
-					$(document).contextmenu('showEntry', 'undefine', false);
-				}
-				// Context manu on disasm panel
-				if (!$.contains($('#disasm_tab')[0], ui.target[0])) {
-					$(document).contextmenu('showEntry', 'switchview', false);
-				}
-			},
-			select: function(event, ui) {
-				$(document).contextmenu('close');
-				var target = ui.target[0];
-				var address = get_address_from_class(target);
-				if (ui.cmd.indexOf('jumpto_') == 0) {
-					address = ui.cmd.substring(ui.cmd.indexOf('jumpto_') + 7);
-					do_jumpto(address);
-				}
-				switch (ui.cmd) {
-					case 'goto': do_goto(); break;
-					case 'comment': do_comment(target); break;
-					case 'rename': do_rename(target, event); break;
-					case 'define': do_define(target); break;
-					case 'undefine': do_undefine(target); break;
-					case 'randomcolors': do_randomcolors(target); break;
-					case 'switchview': do_switchview(target); break;
-				}
+function drawFlows(container, ops) {
+	const rows = new Map([...container.querySelectorAll('.instruction')].map(row => [row.dataset.location, row]));
+	const rect = container.getBoundingClientRect();
+	const y = row => row.offsetTop + row.offsetHeight / 2;
+	const edges = [];
+	const targets = new Map();
+	for (const op of ops) {
+		const jump = hex(op.jump);
+		const from = rows.get(hex(op.addr ?? op.offset));
+		const to = rows.get(jump);
+		if (!from || !jump || !['jmp', 'cjmp', 'ujmp'].includes(op.type)) continue;
+		if (!targets.has(jump)) targets.set(jump, targets.size % 8);
+		const lane = 8 + targets.get(jump) * 5;
+		const start = y(from);
+		const end = to ? y(to) : BigInt(jump) < BigInt(from.dataset.location) ? 2 : rect.height - 2;
+		const path = `M 54 ${start} H ${lane} V ${end} H 54 M 49 ${end - 3} L 54 ${end} L 49 ${end + 3}`;
+		edges.push(`<path class="${op.type === 'cjmp' ? 'conditional' : ''}" d="${path}"/>`);
+	}
+	container.insertAdjacentHTML('beforeend', '<svg aria-hidden="true" class="flow-lines">' + edges.join('') + '</svg>');
+}
+
+function disasmToolbar(container) {
+	container.innerHTML = '<div class="panel-bar"><button type="button" id="disasm-mode"></button>'
+		+ '<button type="button" id="disasm-prev">Earlier</button><button type="button" id="disasm-next">Later</button>'
+		+ '<button type="button" id="disasm-actions">Actions</button><span id="disasm-view-status" class="muted"></span></div>'
+		+ '<div id="disasm-content"></div>';
+	$('disasm-mode').textContent = state.disasmMode === 'graph' ? 'Linear view' : 'Graph view';
+	$('disasm-mode').onclick = switchDisasm;
+	$('disasm-prev').onclick = () => run(() => stepDisasm(-1, true));
+	$('disasm-next').onclick = () => run(() => stepDisasm(1, true));
+	$('disasm-actions').onclick = event => {
+		const rect = event.currentTarget.getBoundingClientRect();
+		openDisasmMenu({ preventDefault() {}, clientX: rect.left, clientY: rect.bottom }, state.address);
+	};
+	container.oncontextmenu = event => {
+		const target = event.target.closest('[data-address], .instruction');
+		const address = target?.dataset.address || target?.dataset.location;
+		if (address && !event.shiftKey) openDisasmMenu(event, address);
+	};
+}
+
+async function renderDisasm(container, signal) {
+	const address = state.address;
+	if (!address) return;
+	disasmToolbar(container);
+	const content = $('disasm-content');
+	let flat = true;
+	if (state.disasmMode === 'graph') {
+		const graph = list(await json('agj @ ' + address, signal))[0];
+		signal.throwIfAborted();
+		const count = graph?.blocks?.length || 0;
+		if (count && count <= 600 && window.dagre) {
+			drawGraph(content, graph);
+			$('disasm-prev').disabled = $('disasm-next').disabled = true;
+			disasmWindow = graph.blocks.flatMap(block => list(block.ops));
+			flat = false;
+		} else {
+			$('disasm-view-status').textContent = count > 600 ? 'Graph has ' + count + ' blocks. Showing linear view.'
+				: count ? 'Graph layout unavailable' : 'No function graph at this address';
+		}
+	}
+	if (flat) {
+		const [before, after] = await Promise.all([
+			BigInt(address) > 0n ? json(`pdj -${disasmPage} @ ${address}`, signal) : [],
+			json(`pdj ${disasmPage} @ ${address}`, signal)
+		]);
+		signal.throwIfAborted();
+		const byAddress = new Map();
+		for (const op of [...list(before), ...list(after)]) {
+			const key = hex(op.addr ?? op.offset);
+			if (key) byAddress.set(key, op);
+		}
+		disasmWindow = [...byAddress.values()];
+		const rows = disasmWindow.map(instruction).join('');
+		const flow = enabled('asm.lines');
+		content.innerHTML = rows ? `<div class="disasm-list${flow ? ' with-flow' : ''}">${rows}</div>` : message('No instructions at this address.');
+		if (flow && rows) drawFlows(content.firstElementChild, disasmWindow);
+		$('disasm-prev').disabled = !rows || BigInt(address) === 0n;
+		$('disasm-next').disabled = !rows;
+	}
+	highlightAddress(true);
+}
+
+function switchDisasm() {
+	state.disasmMode = state.disasmMode === 'graph' ? 'linear' : 'graph';
+	renderView();
+}
+
+async function stepDisasm(direction, page = false) {
+	if (!disasmWindow.length || center.getAttribute('aria-busy') === 'true') return;
+	const here = disasmWindow.findIndex(op => hex(op.addr ?? op.offset) === state.address);
+	const target = page ? (direction < 0 ? 0 : disasmWindow.length - 1) : here + direction;
+	const op = disasmWindow[target];
+	const address = hex(op?.addr ?? op?.offset);
+	if (address && address !== state.address) {
+		const keep = !page && target > 1 && target < disasmWindow.length - 2;
+		await seek(address, 'disasm', undefined, keep);
+		if (keep) highlightAddress(true);
+	} else if (direction > 0 && center.querySelector('.disasm-list')) {
+		const last = disasmWindow.at(-1);
+		const next = hex(BigInt(last.addr ?? last.offset) + BigInt(last.size || 1));
+		if (next) await seek(next, 'disasm');
+	}
+}
+
+function disasmKeys(event) {
+	const actions = {
+		j: () => stepDisasm(1), k: () => stepDisasm(-1),
+		h: () => historyMove(-1), l: () => historyMove(1), ' ': switchDisasm,
+		n: () => editDisasm('rename', state.address), ';': () => editDisasm('comment', state.address),
+		c: () => editDisasm('define', state.address), u: () => editDisasm('undefine', state.address),
+		m: () => {
+			state.minimap = !state.minimap;
+			if ($('graph-overview')) $('graph-overview').hidden = !state.minimap;
+		}
+	};
+	if ((event.key === ' ' && event.target.closest('button, summary, a')) || !actions[event.key] || !state.address) return;
+	event.preventDefault();
+	run(actions[event.key]);
+}
+
+async function editDisasm(action, address) {
+	if (!address) return;
+	let request;
+	if (action === 'comment') {
+		const op = disasmWindow.find(row => hex(row.addr ?? row.offset) === address);
+		const text = prompt('Comment at ' + address, op?.comment ? decodeText(op.comment) : '');
+		if (text == null) return;
+		request = text ? 'CCu base64:' + encodeText(text) : 'CC-';
+	} else if (action === 'rename') {
+		const functionInfo = list(await json('afij @ ' + address))[0];
+		const atStart = hex(functionInfo?.addr ?? functionInfo?.offset) === address;
+		const text = prompt(atStart ? 'Function name' : 'Flag name', atStart ? functionInfo.name : '');
+		if (text == null) return;
+		if (!/^[\w.$:]+$/.test(text)) throw new Error('Use letters, digits, underscores, dots, dollar signs or colons in names.');
+		request = atStart ? 'afn ' + text : 'f ' + text;
+	} else if (action === 'define') {
+		request = 'af';
+	} else {
+		if (!confirm('Remove the function containing ' + address + '?')) return;
+		request = 'af-';
+	}
+	await command(request + ' @ ' + address);
+	refreshAfterEdit();
+}
+
+function openDisasmMenu(event, address) {
+	showMenu(event, [
+		['Go to ' + address, () => seek(address, 'disasm')],
+		['Show in hex dump', () => seek(address, 'hex')],
+		['Decompile function', () => seek(address, 'decompiler')],
+		['Show cross-references', () => showXrefs(address)],
+		['Set flag or rename function', () => editDisasm('rename', address)],
+		['Edit comment', () => editDisasm('comment', address)],
+		['Define function', () => editDisasm('define', address)],
+		['Remove function', () => editDisasm('undefine', address)],
+		['Function details', () => showFunction(address)]
+	]);
+}
+
+function showDisasmDetails(title, body) {
+	$('disasm-details')?.remove();
+	const pane = document.createElement('section');
+	pane.id = 'disasm-details';
+	pane.className = 'panel-body';
+	pane.innerHTML = '<div class="panel-bar"><strong>' + esc(title)
+		+ '</strong><button type="button">Close</button></div>' + body;
+	$('disasm-content').before(pane);
+	pane.querySelector('button').onclick = () => pane.remove();
+	center.scrollTo(0, 0);
+	return pane;
+}
+
+async function showXrefs(address) {
+	const signal = controller.signal;
+	const [incoming, outgoing] = await Promise.all([json('axtj @ ' + address, signal), json('axfj @ ' + address, signal)]);
+	signal.throwIfAborted();
+	const links = (items, key) => list(items).map(ref => [
+		addressButton(hex(ref[key] ?? ref.addr)), esc(ref.type), esc(ref.opcode ?? ref.fcn_name)
+	]);
+	showDisasmDetails('Cross-references at ' + address,
+		[['Incoming', links(incoming, 'from')], ['Outgoing', links(outgoing, 'to')]]
+			.map(([label, rows]) => '<h3>' + label + '</h3>' + (rows.length
+				? table(['Address', 'Type', 'Instruction'], rows) : '<p class="muted">No references</p>')).join(''));
+}
+
+async function showFunction(address) {
+	const signal = controller.signal;
+	const [info, groups] = await Promise.all([json('afij @ ' + address, signal), json('afvj @ ' + address, signal)]);
+	signal.throwIfAborted();
+	const fn = list(info)[0];
+	if (!fn) {
+		showDisasmDetails('Function at ' + address, '<p class="muted">No function at this address.</p>');
+		return;
+	}
+	const variables = Array.isArray(groups) ? groups : Object.values(groups || {}).flatMap(list);
+	const rows = variables.map((variable, i) => {
+		const { name, kind, type, ref } = variable;
+		const location = ref && typeof ref === 'object' ? String(ref.base ?? '') + (ref.offset < 0 ? '' : '+') + ref.offset : ref;
+		const edit = /^[\w.$:]+$/.test(name) ? `<button type="button" data-var="${i}">Rename</button>` : '';
+		return [esc(name), esc(kind), esc(type), esc(location), edit];
+	});
+	const pane = showDisasmDetails('Function at ' + hex(fn.addr ?? fn.offset),
+		'<pre class="wrap">' + esc(fn.signature || fn.name) + '</pre>'
+		+ (rows.length ? table(['Name', 'Kind', 'Type', 'Location', ''], rows) : '<p class="muted">No variables.</p>'));
+	pane.querySelectorAll('[data-var]').forEach(button => {
+		button.onclick = () => run(async () => {
+			const old = variables[Number(button.dataset.var)].name;
+			const name = prompt('Rename ' + old, old);
+			if (name == null || name === old) return;
+			if (!/^[\w.$:]+$/.test(name)) throw new Error('Enter a valid variable name.');
+			await command('afvn ' + name + ' ' + old + ' @ ' + address);
+			if (!signal.aborted) {
+				await renderDisasm(center, signal);
+				await showFunction(address);
 			}
 		});
-
-	// Show disasm panel and seek to entrypoint
-	if (mode === 'flat')
-		this.display_flat();
-	else if (mode === 'graph')
-		this.display_graph();
-	var addr = null;
-	if (this.selected_offset !== null) {
-		addr = this.selected_offset;
-	} else {
-		addr = this.base;
-	}
-	r2ui.seek(addr, true);
-	if (addr.indexOf('0x') === 0) {
-		addr = address_canonicalize(addr);
-	} else {
-		addr = r2.get_flag_address(addr);
-	}
-	scroll_to_address(addr);
-};
-DisasmPanel.prototype.seek = function(addr) {
-		var panel = this.panel;
-		var error = false;
-		if (this.display === 'graph') {
-			panel.innerHTML = '';
-			r2.cmd('agj ' + addr, function(x) {
-				panel.innerHTML = '<div id=\'minimap\'></div></div><div id=\'canvas\' class=\'canvas enyo-selectable ec_gui_background\'></div>';
-				// If render fails (address does not belong to function) then switch to flat view
-				if (render_graph(x) === false) error = true;
-			});
-		}
-		if (error) this.display_flat();
-		if (this.display === 'flat') {
-			this.min = this.max = 0;
-			r2.get_disasm_before_after(addr, -100, 100, function(x) {
-				panel.innerHTML = '<div id=\'canvas\' class=\'canvas enyo-selectable ec_gui_background\'></div>';
-				r2ui._dis.instructions = x;
-				render_instructions(r2ui._dis.instructions);
-			});
-		}
-		this.selected = get_element_by_address(addr);
-		this.selected_offset = addr;
-
-		render_history();
-		rehighlight_iaddress(addr);
-	};
-DisasmPanel.prototype.display_graph = function() {
-	this.display = 'graph';
-	$('#main_panel').removeClass('ec_gui_background');
-	$('#main_panel').addClass('ec_gui_alt_background');
-	if ($('#minimap').length) $('#minimap')[0].innerHTML = '';
-};
-DisasmPanel.prototype.display_flat = function() {
-	this.display = 'flat';
-	$('#main_panel').removeClass('ec_gui_alt_background');
-	$('#main_panel').addClass('ec_gui_background');
-	if ($('#minimap').length) $('#minimap')[0].innerHTML = '';
-};
-DisasmPanel.prototype.goToAddress = function() {
-	if (this.renaming === null && this.selected !== null && (this.selected.className.indexOf(' addr ') > -1)) {
-		var address = get_address_from_class(this.selected);
-		if (this.selected.className.indexOf('ec_gui_dataoffset') > -1) {
-			// address is located in not executable memory, switching to hex view
-			r2ui.openpage(address, 2);
-			return;
-		}
-		if (address !== undefined && address !== null) {
-			address = address_canonicalize(address);
-			do_jumpto(address);
-		}
-	}
-};
-DisasmPanel.prototype.handleInputTextChange = function() {
-	if (this.renaming !== null && this.rbox.value.length > 0) {
-		if ($(this.selected).hasClass('insaddr')) {
-			var old_value = get_offset_flag(r2ui._dis.selected_offset);
-			var type = 'offsets';
-			r2.cmdj('afij @ ' + r2ui._dis.selected_offset, function(x) {
-				if (x !== null && x !== undefined) {
-					if ('0x' + x[0].addr.toString(16) === r2ui._dis.selected_offset) {
-						type = 'functions';
-					}
-				}
-			});
-			rename(r2ui._dis.selected_offset, old_value, this.rbox.value, type);
-		} else if ($(this.selected).hasClass('faddr')) {
-			if ($(this.selected).hasClass('fvar'))
-				r2.cmd('afvn ' + r2ui._dis.renameOldValue + ' ' + r2ui._dis.rbox.value + ' @ ' + r2ui._dis.selected_offset, function() {});
-			else if ($(this.selected).hasClass('farg'))
-				r2.cmd('afan ' + r2ui._dis.renameOldValue + ' ' + r2ui._dis.rbox.value + ' @ ' + r2ui._dis.selected_offset, function() {});
-		} else {
-			// TODO, try to recognize other spaces
-			var old_value = r2ui._dis.renameOldValue;
-			if (old_value.indexOf('0x') === 0) old_value = '';
-			rename(r2ui._dis.selected_offset, old_value, r2ui._dis.rbox.value, '*');
-		}
-		var instruction;
-		if (this.display == 'flat') instruction = $(this.selected).closest('.instructionbox').find('.insaddr')[0];
-		if (this.display == 'graph') instruction = $(this.selected).closest('.instruction').find('.insaddr')[0];
-		this.renaming = null;
-		var address = get_address_from_class(instruction);
-		update_binary_details();
-		r2ui.seek(address, false);
-		scroll_to_address(address);
-	}
-};
-function scroll_to_address(address, pos) {
-	if (address === undefined || address === null) return;
-	var offset = 0;
-	if (pos == 'top') offset = $('#center_panel').height();
-	else if (pos == 'bottom') offset = 0;
-	else offset = window.innerHeight / 2;
-	var elements = $('.insaddr.addr_' + address);
-	if (elements === undefined || elements === null) return;
-	if (elements[0] === undefined || elements[0] === null) return;
-	var top = elements[0].documentOffsetTop() - offset;
-	top = Math.max(0, top);
-	$('#center_panel').scrollTo(top, {axis: 'y'});
-	r2ui._dis.scroll_offset = top;
-}
-
-function handleClick(inEvent) {
-
-	if ($(inEvent.target).hasClass('addr')) {
-		// Single click on a sidebar entry (functions, symbols, flags, ...)
-		// seeks right away instead of requiring a double click
-		if ($(inEvent.target).hasClass('flag') || $(inEvent.target).hasClass('xref')) {
-			var flag_address = get_address_from_class(inEvent.target);
-			if (flag_address !== undefined && flag_address !== null) {
-				do_jumpto(address_canonicalize(flag_address));
-			}
-			return;
-		}
-		if ($(inEvent.target).hasClass('history')) {
-			var idx = inEvent.target.className.split(' ').filter(function(x) { return x.substr(0, 'history_idx_'.length) == 'history_idx_'; });
-			idx = String(idx).split('_')[2];
-			r2ui.history_idx = idx;
-			do_jumpto(r2ui.history[idx]);
-		}
-		// If instruction address, add address to history
-		else if ($(inEvent.target).hasClass('insaddr')) {
-			var address = get_address_from_class(inEvent.target);
-			r2ui._dis.selected = inEvent.target;
-			r2ui._dis.selected_offset = address;
-			rehighlight_iaddress(address);
-
-			r2ui.history_push(address);
-			render_history();
-			var get_more_instructions = false;
-			var next_instruction;
-			var prev_instruction;
-			var address;
-			if (r2ui._dis.display == 'flat') {
-				next_instruction = $(r2ui._dis.selected).closest('.instructionbox').next().find('.insaddr')[0];
-				if ($('#gbox .instructionbox').index($(r2ui._dis.selected).closest('.instructionbox')[0]) > $('#gbox .instructionbox').length - 10) {
-					get_more_instructions = true;
-					address = get_address_from_class(next_instruction);
-				}
-				prev_instruction = $(r2ui._dis.selected).closest('.instructionbox').prev().find('.insaddr')[0];
-				if ($('#gbox .instructionbox').index($(r2ui._dis.selected).closest('.instructionbox')[0]) < 10) {
-					get_more_instructions = true;
-					address = get_address_from_class(prev_instruction);
-				}
-			}
-			if (r2ui._dis.display == 'graph') {
-				var next_instruction = $(r2ui._dis.selected).closest('.instruction').next().find('.insaddr')[0];
-				if (next_instruction === undefined || next_instruction === null) {
-					next_instruction = $(r2ui._dis.selected).closest('.basicblock').next().find('.insaddr')[0];
-				}
-				var prev_instruction = $(r2ui._dis.selected).closest('.instruction').prev().find('.insaddr')[0];
-				if (prev_instruction === undefined || prev_instruction === null) {
-					prev_instruction = $(r2ui._dis.selected).closest('.basicblock').prev().find('.insaddr').last()[0];
-				}
-			}
-			if (get_more_instructions) {
-				r2ui.seek(address, false);
-				rehighlight_iaddress(address);
-				scroll_to_address(address);
-			}
-		}
-	} else if ($(inEvent.target).hasClass('fvar') || $(inEvent.target).hasClass('farg')) {
-		var eid = null;
-		var address = get_address_from_class(inEvent.target, 'faddr');
-		r2ui._dis.selected = inEvent.target;
-		r2ui._dis.selected_offset = address;
-		var classes = inEvent.target.className.split(' ');
-		for (var j in classes) {
-			var klass = classes[j];
-			if (klass.indexOf('id_') === 0) eid = klass.substring(3);
-		}
-		if (eid !== null) rehighlight_iaddress(eid, 'id');
-	}
-}
-
-function handleDoubleClick(inEvent) {
-	if ($(inEvent.target).hasClass('addr') && !$(inEvent.target).hasClass('insaddr')) {
-		var address = get_address_from_class(inEvent.target);
-		do_jumpto(address);
-	}
-}
-
-// key handler
-function handleKeypress(inEvent) {
-	var keynum = inEvent.keyCode || inEvent.charCode || inEvent.which || 0;
-	var key = String.fromCharCode(keynum);
-	// console.log(key);
-
-	if (inEvent.ctrlKey || inEvent.metaKey) return;
-	if ($(inEvent.target).prop('tagName') === 'INPUT' || $(inEvent.target).prop('tagName') === 'TEXTAREA') return;
-
-	if (r2ui._dis.renaming !== null) return;
-
-	// Spacebar Switch flat and graph views
-	if (key === ' ') {
-		do_switchview();
-		inEvent.preventDefault();
-	}
-
-	if (key === 'm' && r2ui._dis.display == 'graph') toggle_minimap();
-
-	// h Seek to previous address in history
-	if (key === 'h') do_jumpto(r2ui.history_prev());
-
-	// l Seek to next address in history
-	if (key === 'l') do_jumpto(r2ui.history_next());
-
-	// j Seek to next Instruction
-	if (key === 'j') {
-		var get_more_instructions = false;
-		if ($(r2ui._dis.selected).hasClass('insaddr')) {
-			var next_instruction;
-			if (r2ui._dis.display == 'flat') {
-				next_instruction = $(r2ui._dis.selected).closest('.instructionbox').next().find('.insaddr')[0];
-				if ($('#gbox .instructionbox').index($(r2ui._dis.selected).closest('.instructionbox')[0]) > $('#gbox .instructionbox').length - 10) get_more_instructions = true;
-			}
-			if (r2ui._dis.display == 'graph') {
-				var next_instruction = $(r2ui._dis.selected).closest('.instruction').next().find('.insaddr')[0];
-				if (next_instruction === undefined || next_instruction === null) {
-					next_instruction = $(r2ui._dis.selected).closest('.basicblock').next().find('.insaddr')[0];
-				}
-			}
-
-			// if (next_instruction === null || next_instruction === undefined) return;
-			var address = get_address_from_class(next_instruction);
-			if (get_more_instructions) {
-				r2ui.seek(address, false);
-			} else {
-				r2ui.history_push(address);
-				render_history();
-				r2ui._dis.selected = next_instruction;
-				r2ui._dis.selected_offset = address;
-			}
-			rehighlight_iaddress(address);
-			scroll_to_address(address);
-		}
-	}
-	// k Seek to previous instruction
-	if (key === 'k') {
-		var get_more_instructions = false;
-		if ($(r2ui._dis.selected).hasClass('insaddr')) {
-			var prev_instruction;
-			if (r2ui._dis.display == 'flat') {
-				prev_instruction = $(r2ui._dis.selected).closest('.instructionbox').prev().find('.insaddr')[0];
-				if ($('#gbox .instructionbox').index($(r2ui._dis.selected).closest('.instructionbox')[0]) < 10) get_more_instructions = true;
-			}
-			if (r2ui._dis.display == 'graph') {
-				var prev_instruction = $(r2ui._dis.selected).closest('.instruction').prev().find('.insaddr')[0];
-				if (prev_instruction === undefined || prev_instruction === null) {
-					prev_instruction = $(r2ui._dis.selected).closest('.basicblock').prev().find('.insaddr').last()[0];
-				}
-			}
-			var address = get_address_from_class(prev_instruction);
-			if (get_more_instructions) {
-				r2ui.seek(address, false);
-			} else {
-				r2ui.history_push(address);
-				render_history();
-				r2ui._dis.selected = prev_instruction;
-				r2ui._dis.selected_offset = address;
-			}
-			rehighlight_iaddress(address);
-			scroll_to_address(address);
-		}
-	}
-	// c Define function
-	if (key === 'c') do_define(r2ui._dis.selected);
-
-	// u Clear function metadata
-	if (key === 'u') do_undefine(r2ui._dis.selected);
-
-	// g Go to address
-	if (key === 'g') {
-		var a = prompt('Go to');
-		if (a !== null) do_jumpto(a);
-	}
-
-	// ; Add comment
-	if (key === ';') do_comment(r2ui._dis.selected);
-
-	// n Rename
-	if (key === 'n') do_rename(r2ui._dis.selected, inEvent);
-
-	if (key === 'R') do_randomcolors();
-
-	// esc
-	if (keynum === 27) {
-		// Esc belongs to renaming
-		if (r2ui._dis.renaming !== null) {
-			r2ui._dis.renaming.innerHTML = r2ui._dis.renameOldValue;
-			r2ui._dis.renaming = null;
-		} else {
-			// go back in history
-			var addr = r2ui.history_prev();
-			if (addr !== undefined && addr !== null) r2ui.seek(addr, false);
-			scroll_to_address(addr);
-		}
-	}
-	// enter
-	if (keynum === 13) {
-		r2ui._dis.goToAddress();
-	}
-}
-
-function do_switchview() {
-	$('#switch_button').text('loading ...');
-	var address = get_address_from_class(r2ui._dis.selected);
-	if (address !== undefined && address !== null) {
-		if (r2ui._dis.display === 'flat') r2ui._dis.display_graph();
-		else if (r2ui._dis.display === 'graph') r2ui._dis.display_flat();
-		r2ui.seek(address, true);
-		scroll_to_address(address);
-	}
-	$('#switch_button').text('switch view');
-}
-
-function do_jumpto(address) {
-	var element = $('.insaddr.addr_' + address);
-	if (element.length > 0) {
-		r2ui.history_push(address);
-		r2ui._dis.selected = element[0];
-		r2ui._dis.selected_offset = address;
-		render_history();
-	} else {
-		r2ui.seek(address, true);
-	}
-	rehighlight_iaddress(address);
-	scroll_to_address(address);
-}
-
-function do_rename(element, inEvent) {
-	var address = get_address_from_class(element);
-	if ($(element).hasClass('addr') && $(element).hasClass('flag')) {
-		var space = '*';
-		if ($(element).hasClass('function')) space = 'functions';
-		if ($(element).hasClass('import')) space = 'functions';
-		if ($(element).hasClass('symbol')) space = 'symbols';
-		if ($(element).hasClass('reloc')) space = 'relocs';
-		if ($(element).hasClass('section')) space = 'sections';
-		if ($(element).hasClass('string')) space = 'strings';
-		var old_value = $(element).html();
-		var new_name = prompt('New name', old_value);
-		if (new_name !== null) {
-			rename(address, old_value, new_name, space);
-			store_scroll_offset();
-			r2ui.seek('$$', false);
-			scroll_to_last_offset();
-		}
-	} else if (r2ui._dis.renaming === null && element !== null && $(element).hasClass('addr')) {
-		r2ui._dis.selected = element;
-		r2ui._dis.selected_offset = address;
-		r2ui._dis.renaming = element;
-		r2ui._dis.renameOldValue = element.innerHTML;
-		r2ui._dis.rbox = document.createElement('input');
-		r2ui._dis.rbox.setAttribute('type', 'text');
-		r2ui._dis.rbox.setAttribute('id', 'rename');
-		r2ui._dis.rbox.setAttribute('style', 'border-width: 0;padding: 0;');
-		r2ui._dis.rbox.setAttribute('onChange', 'handleInputTextChange()');
-		if ($(element).hasClass('insaddr')) {
-			var value = get_offset_flag(address);
-			r2ui._dis.rbox.setAttribute('value', value);
-			r2ui._dis.rbox.setSelectionRange(value.length, value.length);
-		} else {
-			r2ui._dis.rbox.setAttribute('value', r2ui._dis.renameOldValue);
-			r2ui._dis.rbox.setSelectionRange(r2ui._dis.renameOldValue.length, r2ui._dis.renameOldValue.length);
-		}
-		r2ui._dis.renaming.innerHTML = '';
-		r2ui._dis.renaming.appendChild(r2ui._dis.rbox);
-		setTimeout('r2ui._dis.rbox.focus();', 200);
-		inEvent.returnValue = false;
-		inEvent.preventDefault();
-	} else if (r2ui._dis.renaming === null && element !== null && $(element).hasClass('faddr')) {
-		address = get_address_from_class(element, 'faddr');
-		r2ui._dis.selected = element;
-		r2ui._dis.selected_offset = address;
-		r2ui._dis.renaming = element;
-		r2ui._dis.renameOldValue = element.innerText;
-		r2ui._dis.rbox = document.createElement('input');
-		r2ui._dis.rbox.setAttribute('type', 'text');
-		r2ui._dis.rbox.setAttribute('id', 'rename');
-		r2ui._dis.rbox.setAttribute('style', 'border-width: 0;padding: 0;');
-		r2ui._dis.rbox.setAttribute('onChange', 'handleInputTextChange()');
-		r2ui._dis.rbox.setAttribute('value', r2ui._dis.renameOldValue);
-		r2ui._dis.rbox.setSelectionRange(r2ui._dis.renameOldValue.length, r2ui._dis.renameOldValue.length);
-		r2ui._dis.renaming.innerHTML = '';
-		r2ui._dis.renaming.appendChild(r2ui._dis.rbox);
-		setTimeout('r2ui._dis.rbox.focus();', 200);
-		inEvent.returnValue = false;
-		inEvent.preventDefault();
-	}
-	update_binary_details();
-}
-
-function do_comment(element) {
-	var address = get_address_from_class(element);
-	var c =  prompt('Comment');
-	if (c !== null) {
-		r2.cmd('CC ' + c  + ' @ ' + address);
-		r2ui.seek(address, false);
-		scroll_to_address(address);
-	}
-}
-
-function do_undefine(element) {
-	var address = get_address_from_class(element);
-	r2.cmd('af-');
-	r2.update_flags();
-	update_binary_details();
-	if (r2ui._dis.display == 'graph') r2ui._dis.display_flat();
-	r2ui.seek(address, false);
-	scroll_to_address(address);
-}
-
-function do_define(element) {
-	var address = get_address_from_class(element);
-	var msg = prompt('Function name?');
-	if (msg !== null) {
-		r2.cmd('af ' + msg + ' @ ' + address);
-		r2.update_flags();
-		update_binary_details();
-		r2ui.seek(address, false);
-		scroll_to_address(address);
-	}
+	});
 }

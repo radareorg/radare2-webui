@@ -1,368 +1,176 @@
-// HEXDUMP PANEL
-var HexPanel = function() {
-	this.block = 1024;
-	this.base = 'entry0';
-	this.first = 0;
-	this.last = 0;
-	this.lines = {};
-	this.scrolling = false;
-	this.renaming = null;
-	this.dwors = null;
-	this.renameOldValue = '';
-	this.rbox = null;
-	this.address = null;
-	this.scroll_offset = 0;
-	this.dragStart = -1;
-	this.dragEnd = -1;
-	this.isDragging = false;
-};
-HexPanel.prototype.scrollTo = function() {
-};
-HexPanel.prototype.render = function() {
-	r2ui.seek('$$', false);
-	$('#center_panel').unbind('click');
-	$(document).unbind('keypress');
-	$(document).unbind('click');
-	$(document).unbind('dblclick');
+const hexPageSize = 512;
 
-	$('#center_panel').scroll(on_hex_scroll);
-	$(document).keypress(handle_hex_keypress);
-	$(document).dblclick(handle_hex_double_click);
-	// $(document).click(rename_dword);
-	// $(document).dblclick(handle_hex_double_click);
-	// Context menu for dwords:
-	$('#center_panel').contextmenu({
-		delegate: '.dword',
-		menu: [
-			{title: 'bytes to console', cmd: 'hex_menu_to_console'}
-		],
-		preventSelect: true,
-		preventContextMenuForPopup: true,
-		show: false,
-		select: function(event, ui) {
-			$(document).contextmenu('close');
-			switch (ui.cmd) {
-				case 'hex_menu_to_console': hex_menu_to_console(); break;
+async function renderHex(container, signal) {
+	const address = BigInt(state.address);
+	const virtual = enabled('io.va');
+	const [files, maps] = await Promise.all([
+		json('oj', signal), virtual ? json('omj', signal) : []
+	]);
+	signal.throwIfAborted();
+	const active = list(files).find(file => file.raised) || list(files).find(file => file.fd === state.info.core?.fd);
+	const ranges = list(maps).filter(map => hex(map.from) && hex(map.to))
+		.map(map => [BigInt(map.from), BigInt(map.to), map.fd]);
+	const size = BigInt(active?.size ?? state.info.core?.size ?? 0);
+	if (!ranges.length && size > 0n && hex(size - 1n)) ranges.push([0n, size - 1n]);
+	const region = ranges.find(([start, end]) => address >= start && address <= end);
+	ranges.sort((a, b) => compareAddress(a[0], b[0]));
+	const aligned = address - address % 16n;
+	const base = region && aligned < region[0] ? region[0] : aligned;
+	const limit = region ? region[1] - base + 1n : BigInt(ranges.length ? 0 : hexPageSize);
+	const count = Math.min(Number(limit), hexPageSize);
+	const data = count ? list(await json(`p8j ${count} @ ${hex(base)}`, signal)).slice(0, count) : [];
+	signal.throwIfAborted();
+	const mappedFile = list(files).find(file => file.fd === region?.[2]);
+	const writable = (mappedFile?.writable ?? active?.writable ?? state.info.core?.iorw) === true || enabled('io.cache');
+	const rows = [];
+	for (let offset = 0; offset < data.length; offset += 16) {
+		const chunk = data.slice(offset, offset + 16);
+		const byteButton = (value, index, ascii) => {
+			const byte = value.toString(16).padStart(2, '0');
+			const text = ascii ? value >= 32 && value < 127 ? String.fromCharCode(value) : '·' : byte;
+			const title = hex(base + BigInt(offset + index)) + ' · ' + byte;
+			return `<button type="button" class="${value === 0 || value === 255 ? 'dim' : ''}" data-byte="${offset + index}" title="${title}" tabindex="-1">${esc(text)}</button>`;
+		};
+		rows.push('<div class="hex-row"><span>' + hex(base + BigInt(offset)).padStart(10, '\u00a0') + '</span>'
+			+ '<span class="hex-bytes">' + chunk.map((value, i) => byteButton(value, i, false)).join('') + '</span>'
+			+ '<span class="hex-ascii">' + chunk.map((value, i) => byteButton(value, i, true)).join('') + '</span></div>');
+	}
+	container.innerHTML = '<div class="panel-bar">'
+		+ '<button type="button" id="hex-prev">Previous page</button><button type="button" id="hex-next">Next page</button>'
+		+ '<button type="button" id="hex-copy">Copy bytes</button><button type="button" id="hex-edit">Edit bytes</button>'
+		+ '<span id="hex-selection" class="muted" aria-live="polite"></span></div>'
+		+ (rows.length ? '<div class="hex-grid">' + rows.join('') + '</div>'
+			: message(ranges.length && !region ? 'Address is outside the mapped ranges.' : 'No bytes at this address.'));
+	const initial = Number(address - base);
+	let anchor = Math.min(initial, data.length - 1);
+	let head = anchor;
+	let dragging = false;
+	const grid = container.querySelector('.hex-grid');
+	const byteCells = Array.from(grid?.querySelectorAll('.hex-bytes button') || []);
+	const asciiCells = Array.from(grid?.querySelectorAll('.hex-ascii button') || []);
+	let focused;
+	const range = () => [Math.min(anchor, head), Math.max(anchor, head)];
+	const update = () => {
+		const [start, end] = range();
+		for (let i = 0; i < byteCells.length; i++) {
+			const selected = i >= start && i <= end;
+			byteCells[i].classList.toggle('selected', selected);
+			asciiCells[i].classList.toggle('selected', selected);
+		}
+		if (focused) focused.tabIndex = -1;
+		focused = byteCells[head];
+		if (focused) focused.tabIndex = 0;
+		$('hex-selection').textContent = data.length ? `${hex(base + BigInt(start))} · ${end - start + 1} byte${end === start ? '' : 's'}` : '';
+	};
+	const selected = () => {
+		const [start, end] = range();
+		return data.slice(start, end + 1).map(value => value.toString(16).padStart(2, '0')).join(' ');
+	};
+	const copy = async () => {
+		const text = selected();
+		if (navigator.clipboard) await navigator.clipboard.writeText(text);
+		else {
+			const field = document.createElement('textarea');
+			field.value = text;
+			field.readOnly = true;
+			field.style.position = 'fixed';
+			field.style.opacity = '0';
+			document.body.append(field);
+			field.select();
+			const copied = document.execCommand('copy');
+			field.remove();
+			if (!copied) throw new Error('Clipboard unavailable. Use “Show in console” to select and copy the bytes.');
+		}
+		setStatus('Copied selected bytes');
+	};
+	const edit = async () => {
+		const target = hex(base + BigInt(range()[0]));
+		const input = prompt('Hex bytes at ' + target, selected());
+		if (input == null) return;
+		const value = input.replace(/\s+/g, '').toLowerCase();
+		if (!/^(?:[\da-f]{2})+$/.test(value) || value.length / 2 > data.length - range()[0]) {
+			throw new Error('Enter complete hex byte pairs within this page.');
+		}
+		await command('wx ' + value + ' @ ' + target);
+		const actual = (await command(`p8 ${value.length / 2} @ ${target}`)).trim().toLowerCase();
+		if (actual !== value) throw new Error('radare2 did not write the requested bytes.');
+		renderView();
+		setStatus('Bytes written at ' + target);
+	};
+	const span = BigInt(hexPageSize);
+	const previousRegion = ranges.filter(([, end]) => end < address).at(-1);
+	const followingRegion = ranges.find(([start]) => start > (region?.[1] ?? address));
+	let previous = base >= span ? base - span : 0n;
+	let following = base + span;
+	if (region && base > region[0] && previous < region[0]) previous = region[0];
+	else if (ranges.length && (!region || base === region[0])) {
+		previous = previousRegion ? (previousRegion[1] - span + 1n > previousRegion[0]
+			? previousRegion[1] - span + 1n : previousRegion[0]) : null;
+	}
+	if (ranges.length && (!region || following > region[1])) following = followingRegion?.[0];
+	for (const [id, destination] of [['hex-prev', hex(previous)], ['hex-next', hex(following)]]) {
+		$(id).disabled = !destination || destination === hex(base) || destination === state.address;
+		$(id).onclick = () => run(() => seek(destination, 'hex'));
+	}
+	$('hex-copy').disabled = !data.length;
+	$('hex-copy').onclick = () => run(copy);
+	$('hex-edit').disabled = !data.length || !writable;
+	$('hex-edit').title = writable ? 'Write at the selection' : 'Open the file writable or enable io.cache to edit bytes';
+	$('hex-edit').onclick = () => run(edit);
+	if (grid) {
+		grid.onpointerdown = event => {
+			const byte = event.target.closest('[data-byte]');
+			if (!byte || event.button !== 0) return;
+			dragging = true;
+			head = Number(byte.dataset.byte);
+			if (!event.shiftKey || anchor < 0) anchor = head;
+			update();
+		};
+		grid.onpointermove = event => {
+			if (!dragging || !(event.buttons & 1) || !event.target.matches('[data-byte]')) return;
+			head = Number(event.target.dataset.byte);
+			update();
+		};
+		grid.onpointerup = grid.onpointercancel = () => { dragging = false; };
+		grid.onclick = event => {
+			if (event.detail === 0 && event.target.matches('[data-byte]')) {
+				head = Number(event.target.dataset.byte);
+				if (!event.shiftKey) anchor = head;
+				update();
 			}
-		}
-	});
-
-};
-function hex_menu_to_console() {
-	value = '';
-	if (r2ui._hex.dragEnd > -1 && r2ui._hex.dragStart > -1) {
-		if (r2ui._hex.dragEnd + 1 < r2ui._hex.dragStart) { // reverse select
-			var cells = $('span.dword').slice(r2ui._hex.dragEnd, r2ui._hex.dragStart + 1).addClass('autohighlighti');
-			for (var i in cells) {
-				value += uncolor_dword(cells[i].innerHTML);
+		};
+		grid.ondblclick = event => {
+			if (writable && event.target.matches('[data-byte]')) run(edit);
+		};
+		grid.onkeydown = event => {
+			const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -16, ArrowDown: 16 }[event.key];
+			if (step == null || !event.target.matches('[data-byte]')) return;
+			event.preventDefault();
+			head = Math.min(data.length - 1, Math.max(0, head + step));
+			if (!event.shiftKey) anchor = head;
+			update();
+			byteCells[head]?.focus();
+		};
+		grid.oncontextmenu = event => {
+			if (event.shiftKey || !event.target.matches('[data-byte]')) return;
+			const index = Number(event.target.dataset.byte);
+			const [start, end] = range();
+			if (index < start || index > end) {
+				anchor = head = index;
+				update();
 			}
-		} else {
-			var cells = $('span.dword').slice(r2ui._hex.dragStart, r2ui._hex.dragEnd + 1);
-			for (var i in cells) {
-				value += uncolor_dword(cells[i].innerHTML);
-			}
-		}
-		var old_value = $('#cmd_output').text();
-		$('#cmd_output').html(old_value + '\n' + value);
-	}
-}
-function handle_hex_keypress(inEvent) {
-	var keynum = inEvent.keyCode || inEvent.charCode || inEvent.which || 0;
-	var key = String.fromCharCode(keynum);
-}
-function scroll_to_hexaddress(address, pos) {
-	if (address === undefined || address === null) return;
-	var offset = 0;
-	if (pos == 'top') offset = $('#center_panel').height();
-	else if (pos == 'bottom') offset = 0;
-	else offset = window.innerHeight / 2;
-	var elements = $('.hexaddr.hexaddr_' + address);
-	if (elements === undefined || elements === null) return;
-	if (elements[0] === undefined || elements[0] === null) return;
-	var top = elements[0].documentOffsetTop() - offset;
-	top = Math.max(0, top);
-	$('#center_panel').scrollTo(top, {axis: 'y'});
-	r2ui._dis.scroll_offset = top;
-}
-function on_hex_scroll() {
-	if (!r2ui._hex.scrolling) {
-		r2ui._hex.scrolling = true;
-		var scroll_offset = $('#center_panel').scrollTop();
-		var top_offset = $('.hexoffset').height() - $('#center_panel').height();
-		var container_element = $('#hex_tab');
-		if (scroll_offset === 0) {
-			var new_lines = get_hexdump(r2ui._hex.first - r2ui._hex.block + 16);
-			for (var offset in r2ui._hex.lines) {
-				new_lines[offset] = r2ui._hex.lines[offset];
-			}
-			r2ui._hex.lines = new_lines;
-			html = '<div class=\'hex\'>';
-			html += render_hexdump(r2ui._hex.lines);
-			html += '</div>';
-			$('#hex_tab').html(html);
-			scroll_to_hexaddress('0x' + r2ui._hex.first.toString(16), 'bottom');
-			r2ui._hex.first = r2ui._hex.first - r2ui._hex.block + 16;
-		} else if (scroll_offset > top_offset - 10) {
-			var new_lines = get_hexdump(r2ui._hex.last - 16);
-			for (var offset in new_lines) {
-				r2ui._hex.lines[offset] = new_lines[offset];
-			}
-			r2ui._hex.last = r2ui._hex.last - 16 + r2ui._hex.block;
-			html = '<div class=\'hex\'>';
-			html += render_hexdump(r2ui._hex.lines);
-			html += '</div>';
-			$('#hex_tab').html(html);
-			scroll_to_hexaddress('0x' + r2ui._hex.last.toString(16), 'top');
-		}
-		$('.dword').click(function(inEvent) {
-			if ($(inEvent.target).hasClass('dword')) {
-				var dword = inEvent.target.className.split(' ').filter(function(x) { return x.substr(0, 'dword_'.length) == 'dword_'; });
-				$('.autohighlighti').removeClass('autohighlighti');
-				$('.' + dword).addClass('autohighlighti');
-			}
-		});
-		r2ui._hex.scrolling = false;
-	}
-};
-
-function get_hexdump(addr) {
-	var l = {};
-	r2.cmd('px ' + r2ui._hex.block + '@' + addr, function(x) {
-		var lines = x.split('\n');
-		for (var i in lines) {
-			if (i > 1 && i < lines.length - 1) {
-				var offset = lines[i].split('  ')[0];
-				var dwords = (lines[i].split('  ')[1]).split(' ');
-				var text = lines[i].split('  ')[2].match(/.{1,2}/g);
-				var line = { 'offset': offset, 'dwords': dwords, 'text': text};
-				l[offset] = line;
-			}
-		}
-	});
-	return l;
-}
-function color_dword(dword) {
-	return dword
-				.replace(/(7f)/gi, function(x) {return '<font class=\'ec_b0x7f\'>' + x + '</font>';})
-				.replace(/(ff)/gi, function(x) {return '<font class=\'ec_b0xff\'>' + x + '</font>';})
-				.replace(/(00)/gi, function(x) {return '<font class=\'ec_b0x00\'>' + x + '</font>';});
-}
-function uncolor_dword(cdword) {
-	if (cdword !== undefined && cdword !== null) return cdword.replace(/(<([^>]+)>)/ig, '');
-	else return '';
-}
-function render_hexdump(lines) {
-	r2ui._hex.scrolling = true;
-	var hexoffset = '<div class=\'hexoffset\'><div><div>';
-	var hexdump = '<div class=\'hexdump\' style=\'color: white;\'>';
-	var hextext = '<div class=\'hextext\'>';
-	for (var l in lines) {
-		var line = lines[l];
-		hexoffset += '<span class=\'hexaddr ec_offset hexaddr_' + address_canonicalize(line.offset) + '\'>' + line.offset + '</span><br>';
-		for (var i in line.dwords) {
-			var offset_dec = parseInt(line.offset, 16);
-			offset_dec = offset_dec + i * 2;
-			dword_offset = '0x' + offset_dec.toString(16);
-			hexdump += '<span class=\'dword dword_' + address_canonicalize(dword_offset) + ' line_' + address_canonicalize(line.offset) + '\'>' + color_dword(line.dwords[i]) + '</span> ';
-		}
-		hexdump += '<br>';
-		for (var i in line.text) {
-			var offset_dec = parseInt(line.offset, 16);
-			offset_dec = offset_dec + i * 2;
-			dword_offset = '0x' + offset_dec.toString(16);
-			hextext += '<span class=\'dword dword_' + address_canonicalize(dword_offset) + '\'>' + line.text[i] + '</span>';
-		}
-		hextext += '<br>';
-	}
-	hextext += '</div>';
-	hexdump += '</div>';
-	hexoffset += '</div></div></div>';
-	return hexoffset + hexdump + hextext;
-};
-HexPanel.prototype.seek = function(addr) {
-	this.base = addr;
-	this.first = parseInt(addr, 16);
-	this.last = parseInt(addr, 16) + this.block;
-	this.lines = get_hexdump(addr);
-	html = '<div class=\'hex\'>';
-	html += render_hexdump(this.lines);
-	html += '</div>';
-	$('#hex_tab').html(html);
-	$(document).on('dblclick', '.dword', handle_hex_double_click);
-
-	// $(document).on('mouseenter','.dword', highlight_in);
-	// $(document).on('mouseleave','.dword', highlight_out);
-	// $(document).on('mouseenter','.dword font', highlight_in);
-	// $(document).on('mouseleave','.dword font', highlight_out);
-
-	$(document).on('mousedown', '.dword', rangeMouseDown);
-	$(document).on('mousemove', '.dword', rangeMouseMove);
-	$(document).on('mouseup', '.dword', rangeMouseUp);
-	r2ui._hex.scrolling = false;
-};
-function rangeMouseDown(e) {
-	if (isRightClick(e)) {
-		return false;
-	} else {
-		var allCells = $('span.dword');
-		r2ui._hex.dragStart = allCells.index($(this));
-		r2ui._hex.isDragging = true;
-		if (typeof e.preventDefault != 'undefined') { e.preventDefault(); }
-		document.documentElement.onselectstart = function() { return false; };
-	}
-}
-function rangeMouseUp(e) {
-	if (isRightClick(e)) {
-		return false;
-	} else {
-		var allCells = $('span.dword');
-		r2ui._hex.dragEnd = allCells.index($(e.target));
-		r2ui._hex.isDragging = false;
-		if (r2ui._hex.dragEnd > -1) {
-			selectRange();
-		}
-		document.documentElement.onselectstart = function() { return true; };
-	}
-}
-function rangeMouseMove() {
-	if (r2ui._hex.isDragging) {
-		var allCells = $('span.dword');
-		r2ui._hex.dragEnd = allCells.index($(this));
-		selectRange();
-	}
-}
-function selectRange() {
-	$('span.dword').removeClass('autohighlighti');
-	if (r2ui._hex.dragEnd + 1 < r2ui._hex.dragStart) { // reverse select
-		var cells = $('span.dword').slice(r2ui._hex.dragEnd, r2ui._hex.dragStart + 1).addClass('autohighlighti');
-		for (var i in cells) {
-			if (cells[i].className !== undefined) {
-				var dword = cells[i].className.split(' ').filter(function(x) { return x.substr(0, 'dword_'.length) == 'dword_'; });
-				$('.' + dword).addClass('autohighlighti');
-			}
-		}
-	} else {
-		var cells = $('span.dword').slice(r2ui._hex.dragStart, r2ui._hex.dragEnd + 1);
-		for (var i in cells) {
-			if (cells[i].className !== undefined) {
-				var dword = cells[i].className.split(' ').filter(function(x) { return x.substr(0, 'dword_'.length) == 'dword_'; });
-				$('.' + dword).addClass('autohighlighti');
-			}
-		}
-	}
-}
-function isRightClick(e) {
-	if (e.which) {
-		return (e.which == 3);
-	} else if (e.button) {
-		return (e.button == 2);
-	}
-	return false;
-}
-function handleInputHexChange() {
-	if (r2ui._hex.renaming !== null && r2ui._hex.rbox.value.length > 0) {
-		var value = r2ui._hex.rbox.value;
-		value = value.match(/^[0-9a-f]{0,4}$/gi);
-		if (value === null) {
-			alert('Invalid dword');
-			value = r2ui._hex.renameOldValue;
-		}
-		if (value.length < 4) {
-			var zeroes = '0';
-			var padding = 5 - value.length;
-			for (var i = 0; i < padding; i++) { zeroes += '0'; }
-			value = (zeroes + value).slice(padding * -1);
-		}
-		if (value !== r2ui._hex.renameOldValue) {
-			r2.cmdj('wx 0x' + value.substring(0, 2) + ' @ ' + parseInt(r2ui._hex.dword, 16), function() {});
-			r2.cmdj('wx 0x' + value.substring(2, 4) + ' @ ' + (parseInt(r2ui._hex.dword, 16) + 1), function() {});
-		}
-		r2ui._hex.renaming[0].innerHTML = '<span class=\'dword dword_' + r2ui._hex.dword + ' line_' + r2ui._hex.address + '\'>' + color_dword(value) + '</span>';
-		$('.autohighlighti').removeClass('autohighlighti');
-		$('.dword_' + r2ui._hex.dword).addClass('autohighlighti');
-		r2ui._hex.renaming = null;
-		r2ui._hex.rbox = null;
-	}
-}
-function handle_hex_double_click(inEvent) {
-	// handle offset seek
-	if ($(inEvent.target).hasClass('hexaddr')) {
-		var address = get_address_from_class(inEvent.target, 'hexaddr');
-		console.log(address);
-		r2ui._dis.selected_offset = address;
-		return;
-	}
-	// Handle renaming
-	var write = true;
-	r2.cmdj('ij', function(x) {
-		if (x['core']['mode'].indexOf('w') == -1) {
-			write = false;
-			alert('Not in write mode');
-		}
-	});
-	if (!write) return;
-	var element = null;
-	if ($(inEvent.target).hasClass('dword')) {
-		element = $(inEvent.target);
-	} else if ($(inEvent.target).parent().hasClass('dword')) {
-		element = $(inEvent.target).parent();
-	} else {
-		return;
-	}
-	if (r2ui._hex.renaming === null && element !== null && element.hasClass('dword')) {
-		var classes = element[0].className.split(' ');
-		var dword = 0;
-		var offset = 0;
-		for (var i in classes) {
-			if (classes[i].indexOf('dword_') > -1) {
-				dword = classes[i].substr(6);
-			} else if (classes[i].indexOf('line_') > -1) {
-				offset = classes[i].substr(5);
-			}
-		}
-		r2ui._hex.dword = dword;
-		r2ui._hex.address = offset;
-		r2ui._hex.renaming = element;
-		r2ui._hex.renameOldValue = uncolor_dword(element[0].innerHTML);
-
-		var form = document.createElement('form');
-		form.setAttribute('onSubmit', 'handleInputHexChange(); return false;');
-		form.setAttribute('style', 'display:inline;');
-		r2ui._hex.rbox = document.createElement('input');
-		r2ui._hex.rbox.setAttribute('type', 'text');
-		r2ui._hex.rbox.setAttribute('id', 'rename');
-		r2ui._hex.rbox.setAttribute('style', 'border-width: 0;padding: 0; background-color:yellow; font-family: monospace; font-size: 10pt;');
-		r2ui._hex.rbox.setAttribute('size', '4');
-		r2ui._hex.rbox.setAttribute('maxlength', '4');
-		r2ui._hex.rbox.setAttribute('value', r2ui._hex.renameOldValue);
-		r2ui._hex.rbox.setSelectionRange(r2ui._hex.renameOldValue.length, r2ui._hex.renameOldValue.length);
-		r2ui._hex.renaming[0].innerHTML = '';
-		form.appendChild(r2ui._hex.rbox);
-		r2ui._hex.renaming[0].appendChild(form);
-		setTimeout('r2ui._hex.rbox.focus();', 200);
-		inEvent.returnValue = false;
-		inEvent.preventDefault();
-	}
-}
-function highlight_in(inEvent) {
-	var element = null;
-	if ($(inEvent.target).hasClass('dword')) {
-		element = inEvent.target;
-	} else if ($(inEvent.target).parent().hasClass('dword')) {
-		element = $(inEvent.target).parent()[0];
-	} else {
-		return;
-	}
-	var dword = element.className.split(' ').filter(function(x) { return x.substr(0, 'dword_'.length) == 'dword_'; });
-	$('.' + dword).addClass('autohighlighti');
-}
-function highlight_out() {
-	if (!r2ui._hex.isDragging) $('.autohighlighti').removeClass('autohighlighti');
-}
-function highlight_dword(inEvent) {
-	if ($(inEvent.target).hasClass('dword')) {
-		var dword = inEvent.target.className.split(' ').filter(function(x) { return x.substr(0, 'dword_'.length) == 'dword_'; });
-		$('.autohighlighti').removeClass('autohighlighti');
-		$('.' + dword).addClass('autohighlighti');
+			const items = [
+				['Copy bytes', copy],
+				['Show in console', () => {
+					$('cmd_output').append(document.createTextNode(selected() + '\n'));
+					setConsole(true);
+					$('cmd_output').scrollTop = $('cmd_output').scrollHeight;
+				}],
+				['Disassemble selection', () => seek(hex(base + BigInt(range()[0])), 'disasm')]
+			];
+			if (writable) items.push(['Edit bytes', edit]);
+			showMenu(event, items);
+		};
+		update();
 	}
 }

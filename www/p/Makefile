@@ -7,8 +7,7 @@ build: node_modules
 node_modules:
 	npm install
 
-dist release:
-	npm install
+dist release: node_modules
 	npx gulp release
 	rm -f ../../dist/$(DISTZIP)
 	cd ../../dist && zip -r $(DISTZIP) p
@@ -16,11 +15,9 @@ dist release:
 all: build
 
 run:
-	r2 -q -e scr.html=0 -e http.sandbox=false -e http.ui=p -e http.root=$(PWD)/../../dev -c=H /bin/ls
+	r2 -q -e http.ui=p -e "http.root=$(CURDIR)/../../dev" -c=H /bin/ls
 
 watch:
 	npx gulp watch
 
-indent:
-	# TODO: use semistandard
-	jsfmt -w lib/js/*.js
+.PHONY: all build dist release run watch

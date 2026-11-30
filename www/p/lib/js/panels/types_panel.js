@@ -1,143 +1,58 @@
-var TypesPanel = function() {
-	this.data = [];
-	this.optionSpacer = 300; //space in px for option buttons
-};
-
-TypesPanel.prototype.insertData = function(k, v, array) {
-	if (typeof array === 'undefined') { array = this.data; };
-	var kt = k[0].trim();
-
-	if (k.length == 1) {
-		//base case
-		array.push({
-			label: kt,
-			id: kt,
-			value: v
+async function renderTypes(container, signal) {
+	const output = await command('tk', signal);
+	signal.throwIfAborted();
+	const kinds = new Set(['type', 'typedef', 'struct', 'union', 'enum', 'func']);
+	const records = new Map(output.trim().split('\n').flatMap(line => {
+		const separator = line.indexOf('=');
+		return separator > 0 ? [[line.slice(0, separator), line.slice(separator + 1)]] : [];
+	}));
+	const names = [...records.keys()].filter(name => kinds.has(records.get(name))).sort();
+	container.innerHTML = '<div class="panel-bar"><label>Filter types <input id="type-filter" type="search"></label>'
+		+ '<button id="type-prev" type="button">Previous</button><button id="type-next" type="button">Next</button><span id="type-count" class="muted"></span>'
+		+ '</div><div class="panel-body"><details><summary>Add type</summary><form id="type-form">'
+		+ '<textarea id="type-source" aria-label="C declaration" placeholder="typedef unsigned int counter_t;" required></textarea>'
+		+ '<div><button type="submit">Add declaration</button></div></form></details><div id="type-list"></div></div>';
+	let page = 0;
+	const limit = 100;
+	const draw = () => {
+		const query = $('type-filter').value.trim().toLowerCase();
+		const matches = names.filter(name => !query || (name + ' ' + records.get(name)).toLowerCase().includes(query));
+		const start = page * limit;
+		$('type-list').innerHTML = matches.slice(start, start + limit).map(name =>
+			`<details data-type="${esc(name)}"><summary><span class="mono">${esc(name)}</span> <span class="muted">${records.get(name)}</span></summary></details>`
+		).join('') || message('No matching types.');
+		$('type-prev').disabled = page === 0;
+		$('type-next').disabled = start + limit >= matches.length;
+		$('type-count').textContent = matches.length ? `${start + 1}–${Math.min(start + limit, matches.length)} / ${matches.length}` : '0 results';
+	};
+	$('type-filter').oninput = () => { page = 0; draw(); };
+	$('type-prev').onclick = () => { page--; draw(); };
+	$('type-next').onclick = () => { page++; draw(); };
+	$('type-list').addEventListener('toggle', event => {
+		const detail = event.target;
+		const name = detail.dataset.type;
+		if (!detail.open || !name || detail.children.length > 1) return;
+		const kind = records.get(name);
+		const key = kind + '.' + name;
+		const rows = [...records].filter(([entry]) => entry === key || entry.startsWith(key + '.'));
+		detail.insertAdjacentHTML('beforeend', '<div class="detail-body">'
+			+ (rows.length ? table(['Field', 'Value'], rows.map(([entry, value]) => [esc(entry), esc(value)])) : '')
+			+ (/^[\w.$:]+$/.test(name) ? '<button type="button">Remove type</button>' : '') + '</div>');
+		const button = detail.querySelector('button');
+		if (button) button.onclick = () => run(async () => {
+			if (!confirm('Remove type ' + name + '?')) return;
+			await command('t- ' + name);
+			if (!signal.aborted) renderView();
 		});
-		return;
-	} else if (array.length < 1) {
-		//if current part of k's path doesn't exist, create it
-		array.push({
-			label: kt ,
-			children: []
+	}, true);
+	$('type-form').onsubmit = event => {
+		event.preventDefault();
+		const declaration = $('type-source').value.trim().replace(/\r?\n/g, ' ');
+		run(async () => {
+			if (!declaration || /["\\`\x00-\x1f]/.test(declaration)) throw new Error('Enter a C declaration without double quotes or backticks.');
+			await command('"td ' + declaration + '"');
+			if (!signal.aborted) renderView();
 		});
-		this.insertData(k.slice(1), v, array[0].children);
-		return;
-	}
-
-	//traverse already populated array to find right spot for insertion
-	for (var i in array) {
-		if (array[i].hasOwnProperty('label') && array[i].label === kt) {
-			if (array[i].hasOwnProperty('children')) {
-				this.insertData(k.slice(1), v, array[i].children);
-				return;
-			} else if (k.length > 1) {
-				array[i].children = [];
-				this.insertData(k.slice(1), v, array[i].children);
-				return;
-			}
-		}
-	}
-
-	//was not found in array, create + traverse
-	array.push({
-		label: kt
-	});
-	if (k.length > 1) {
-		array[array.length - 1].children = [];
-		this.insertData(k.slice(1), v, array[array.length - 1].children);
-	}
-};
-
-TypesPanel.prototype.generateContent = function() {
-	var ref = this;
-	r2.cmd('tk', function(result) {
-		var strings = result.split('\n');
-		for (var i in strings) {
-			var s = strings[i].split('=');
-
-			if (s.length < 2)
-				continue;
-
-			var k = s[0].split('.');
-			var v = s[1];
-
-			if (k.length < 2) {
-				continue;
-			}
-
-			ref.insertData(k, v);
-		}
-	});
-};
-
-TypesPanel.prototype.createBarButtons = function() {
-	var $bar = $('#typesButtonBar');
-	var $addButton = $('<button id="addButton">Add type</button>');
-	//Can only do files once we can resolve the non-sandboxed path
-	//var $addFileButton = $('<input type="file" style="color: transparent" id="addFileButton"></button>');
-
-	$addButton.click(function() {
-		var str = prompt('Enter C string:');
-		r2.cmd('"td ' + str + '"', function() { r2ui._typ.render(); });
-	});
-
-	// 	$addFileButton.change(function() {
-	// 		var val = $("#addFileButton").val();
-	// 		r2.cmd('to ' + val, function() { r2ui._typ.render(); });
-	// 	});
-
-	$bar.append($addButton);
-	// 	$bar.append($addFileButton);
-
-};
-
-TypesPanel.prototype.createTree = function() {
-	var $tree = $('#types');
-	$tree.tree({
-		data: this.data,
-		slide: false,
-		autoOpen: 0,
-		useContextMenu: false, //TODO custom context menu for add/remove/edit?
-		selectable: false,
-		onCreateLi: function(node, $li) {
-				var app = '';
-				if (typeof node.value !== 'undefined') {
-					app += ' (' + node.value + ')';
-				}
-				if (node.getLevel() == 2) {
-					//depth level 2 means we're dealing with an actual type
-					var w = r2ui._typ.optionSpacer;
-					if (node.children && node.children.length != 0) {
-						w -= 5; //sub 5px to compensate for fold icon
-					}
-
-					var style = 'font-size: 80%; font-style: normal; font-family: monospace;' +
-								' cursor: pointer; position: absolute; left:' + w + 'px';
-					app +=  '<i class="remove" style="' + style +
-						 '"' + 'data-node-name="' + node.name + '">[-]</i>';
-				}
-				$li.find('.jqtree-element').append(app);
-			}
-	});
-
-	$tree.on('click', '.remove',
-		function(e) {
-			var label = $(e.target).data('node-name');
-			r2.cmd('t- ' + label, function() { r2ui._typ.render(); });
-		});
-};
-
-TypesPanel.prototype.render = function() {
-	$('#types_tab').html(
-		'<div id="typesButtonBar"></div>' +
-		'<div id="types" style="color:rgb(127,127,127)"></div>');
-
-	this.createBarButtons();
-
-	this.data = [];
-	this.maxstr = 0;
-	this.generateContent();
-	this.createTree();
-
-};
+	};
+	draw();
+}

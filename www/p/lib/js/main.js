@@ -1,428 +1,417 @@
-var myLayout;
+'use strict';
 
-// Propagate the r2 `eco` color theme to the UI chrome through CSS variables
-// consumed by panels.css. Only background/widget hues are taken verbatim:
-// the palette's semantic colors (comment red, addr green...) are meant for
-// disassembly text, so foregrounds are neutral tones computed against the
-// theme background and the accent uses the calm `flow` hue.
-function apply_theme() {
-	r2.cmdj('ecj|', function(p) {
-		if (p === null || p === undefined) return;
-		var root = document.documentElement.style;
-		var rgb = function(c) {
-			return 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')';
-		};
-		var mix = function(a, b, t) {
-			return [Math.round(a[0] + (b[0] - a[0]) * t),
-				Math.round(a[1] + (b[1] - a[1]) * t),
-				Math.round(a[2] + (b[2] - a[2]) * t)];
-		};
-		var dist = function(a, b) {
-			return Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
-		};
-		var bg = p['gui.background'] || [20, 20, 20];
-		var is_dark = (bg[0] + bg[1] + bg[2]) / 3 < 128;
-		var fg = is_dark ? [212, 212, 212] : [35, 35, 35];
-		// use widget.bg for raised surfaces only when it is a near-neutral
-		// tone; saturated values (e.g. from `ecr`) would tint all the chrome
-		var bg2 = p['widget.bg'];
-		var saturation = bg2 === undefined ? 999
-			: Math.max(bg2[0], bg2[1], bg2[2]) - Math.min(bg2[0], bg2[1], bg2[2]);
-		if (bg2 === undefined || saturation > 40 || dist(bg2, bg) < 24) {
-			bg2 = mix(bg, fg, 0.08);
+const center = $('center_panel');
+const workspace = $('workspace');
+const root = document.documentElement;
+const narrowWorkspace = matchMedia('(max-width: 850px)');
+const views = new Map([
+	['disasm', ['Disassembler', renderDisasm]], ['decompiler', ['Decompiler', renderDecompiler]],
+	['hex', ['Hex Dump', renderHex]], ['strings', ['Strings', renderStrings]],
+	['comments', ['Comments', renderComments]], ['entropy', ['Entropy', renderEntropy]],
+	['types', ['Types', renderTypes]], ['settings', ['Settings', renderSettings]],
+	['logs', ['Logs', renderLogs]], ['projects', ['Projects', renderProjects]]
+]);
+const state = {
+	address: '', view: 'disasm', file: '', history: [], cursor: -1,
+	info: {}, sidebar: new Map(), palette: {}, options: new Map(), project: '', legacyProject: '',
+	disasmMode: 'linear', minimap: true, syntaxTheme: 'default'
+};
+let controller;
+let sessionRevision = 0;
+let navigationRevision = 0;
+
+function selectView(id, focus = false) {
+	if (!views.has(id)) return;
+	state.view = id;
+	for (const tab of $('view-tabs').children) {
+		const active = tab.dataset.tab === id;
+		tab.setAttribute('aria-selected', active);
+		tab.tabIndex = active ? 0 : -1;
+		if (active) {
+			center.setAttribute('aria-labelledby', tab.id);
+			tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+			if (focus) tab.focus();
 		}
-		var accent = p['flow'] || p['widget.sel'] || fg;
-		root.setProperty('--r2-bg', rgb(bg));
-		root.setProperty('--r2-bg2', rgb(bg2));
-		root.setProperty('--r2-border', rgb(mix(bg, fg, 0.22)));
-		root.setProperty('--r2-fg', rgb(fg));
-		root.setProperty('--r2-fg-muted', rgb(mix(fg, bg, 0.42)));
-		root.setProperty('--r2-accent', rgb(accent));
-		root.setProperty('--r2-accent2', rgb(p['fname'] || accent));
+	}
+	renderView();
+}
+
+function renderView() {
+	controller?.abort();
+	controller = new AbortController();
+	const { signal } = controller;
+	center.oncontextmenu = null;
+	$('context-menu').hidden = true;
+	center.scrollTo(0, 0);
+	center.innerHTML = message('Loading…');
+	center.setAttribute('aria-busy', 'true');
+	views.get(state.view)[1](center, signal).catch(error => {
+		if (!signal.aborted) {
+			center.innerHTML = message(error.message);
+			report(error);
+		}
+	}).finally(() => {
+		if (!signal.aborted) center.removeAttribute('aria-busy');
 	});
 }
 
-$(document).ready(function() {
+function highlightAddress(scroll = false) {
+	let current;
+	for (const node of center.querySelectorAll('[data-location]')) {
+		const selected = node.dataset.location === state.address;
+		node.classList.toggle('selected', selected);
+		if (selected && !current) current = node;
+	}
+	if (scroll) current?.scrollIntoView({ block: 'center', inline: 'nearest' });
+}
 
-	r2.cmd('e scr.html=false');
-	// create tabs FIRST so elems are correct size BEFORE Layout measures them
-	$('#main_panel').tabs({
-		// the 'select' event was removed in jQuery UI 1.10, use 'activate'
-		activate: function(event, ui) {
-			var label = ui.newTab.text();
-			if (label.indexOf('Disas') > -1) r2ui._dis.render();
-			else if (label.indexOf('Decompiler') > -1) r2ui._dec.render();
-			else if (label.indexOf('Comments') > -1) r2ui._cmt.render();
-			else if (label.indexOf('Entropy') > -1) r2ui._ent.render();
-			else if (label.indexOf('Strings') > -1) r2ui._str.render();
-			else if (label.indexOf('Types') > -1) r2ui._typ.render();
-			else if (label.indexOf('Settings') > -1) r2ui._set.render();
-			else if (label.indexOf('Projects') > -1) r2ui._prj.render();
-			else if (label.indexOf('Hex') > -1) r2ui._hex.render();
-			else if (label.indexOf('Logs') > -1) r2ui._log.render();
+function updateHistory() {
+	$('address').value = state.address;
+	$('back').disabled = state.cursor <= 0;
+	$('forward').disabled = state.cursor >= state.history.length - 1;
+	const start = Math.max(0, state.cursor - 5);
+	$('history').innerHTML = state.history.slice(start, start + 9).map((address, i) =>
+		`<button type="button" class="address-link" data-history="${i + start}" ${i + start === state.cursor ? 'aria-current="location"' : ''}>${address}</button>`
+	).join('');
+	updateSidebarHighlight();
+}
+
+function updateSidebarHighlight() {
+	for (const row of workspace.querySelectorAll('.sidebar-rows [data-address]')) {
+		if (row.dataset.address === state.address) row.setAttribute('aria-current', 'location');
+		else row.removeAttribute('aria-current');
+	}
+}
+
+function recordAddress(address, index) {
+	state.address = address;
+	if (index != null) state.cursor = index;
+	else if (state.history[state.cursor] !== address) {
+		state.history.splice(state.cursor + 1, state.history.length, address);
+		if (state.history.length > 200) state.history.shift();
+		state.cursor = state.history.length - 1;
+	}
+	updateHistory();
+}
+
+async function seek(expression, view = state.view, index, keepView = false) {
+	expression = expression.trim();
+	if (!expression || !/^[\w.$:+*%()&^ -]+$/.test(expression)) throw new Error('Enter an address, symbol, or numeric expression.');
+	const revision = ++navigationRevision;
+	const isAddress = /^0x[\da-f]+$/i.test(expression);
+	let address = isAddress ? hex(expression) : '';
+	if (!isAddress) {
+		const resolved = (await command('?v ' + expression)).trim();
+		if (revision !== navigationRevision) return;
+		address = /^0x[\da-f]+$/i.test(resolved) ? hex(resolved) : '';
+		if (address === '0x0' && /^[a-z_.][\w.:]*$/i.test(expression)) {
+			const flags = await json('fj');
+			if (!list(flags).some(entry => entry.name === expression && hex(entry.addr) === '0x0')) address = '';
+		}
+	}
+	if (!address) throw new Error('Could not resolve ' + expression);
+	if (revision !== navigationRevision) return;
+	await command('s ' + address);
+	if (revision !== navigationRevision) return;
+	recordAddress(address, index);
+	setStatus('');
+	if (keepView && state.view === view) highlightAddress(false);
+	else selectView(view);
+}
+
+function historyMove(delta) {
+	const index = state.cursor + delta;
+	if (state.history[index]) return seek(state.history[index], state.view, index);
+}
+
+const sidebars = [
+	['functions', 'Functions', 'aflj', row => [row.addr ?? row.offset, row.name, row.size + ' bytes'],
+		row => !row.name?.startsWith('sym.imp.')],
+	['symbols', 'Symbols', 'isj', row => [row.vaddr ?? row.addr, row.name, row.type]],
+	['relocs', 'Relocs', 'irj', row => [row.vaddr ?? row.paddr, row.name ?? row.type, row.type]],
+	['imports', 'Imports', 'iij', row => [row.plt ?? row.vaddr, row.name, row.bind || row.type]],
+	['flags', 'Flags', 'fj', row => [row.addr ?? row.offset, row.name, row.size + ' bytes']],
+	['sections', 'Sections', 'iSj', row => [row.vaddr ?? row.addr, row.name, (row.perm ?? row.flags ?? '') + ' · ' + row.size + ' bytes']]
+];
+const sidebarPage = 150;
+
+function sidebarRows(detail, entries, filter, page) {
+	const query = filter.trim().toLowerCase();
+	const matches = query ? entries.filter(entry => entry.search.includes(query)) : entries;
+	const start = Math.min(page * sidebarPage, Math.max(0, Math.ceil(matches.length / sidebarPage) - 1) * sidebarPage);
+	detail.querySelector('.sidebar-rows').innerHTML = matches.slice(start, start + sidebarPage).map(entry => {
+		const title = [entry.name, entry.address, entry.description].filter(Boolean).join(' · ');
+		if (!entry.address) return `<div class="muted wrap" title="${esc(title)}">${esc(entry.name)}</div>`;
+		const view = detail.id === 'sections' && !entry.description?.includes('x') ? 'hex' : 'disasm';
+		return addressButton(entry.address, entry.name, view, title);
+	}).join('') || '<p class="muted">' + (query ? 'No matching entries'
+		: detail.id === 'functions' ? 'No functions yet. Select Analyze.' : 'No entries') + '</p>';
+	const pager = detail.querySelector('.sidebar-pager');
+	pager.hidden = matches.length <= sidebarPage;
+	pager.querySelector('span').textContent = `${start + 1}–${Math.min(start + sidebarPage, matches.length)} / ${matches.length}`;
+	pager.querySelector('[data-page="-1"]').disabled = start === 0;
+	pager.querySelector('[data-page="1"]').disabled = start + sidebarPage >= matches.length;
+	updateSidebarHighlight();
+}
+
+async function loadSidebar(config) {
+	const [id, , query, map, include = () => true] = config;
+	if (state.sidebar.has(id)) return state.sidebar.get(id);
+	const revision = sessionRevision;
+	const detail = $(id);
+	const body = detail.querySelector('.detail-body');
+	const pending = json(query).then(payload => {
+		if (revision !== sessionRevision) return;
+		const entries = list(payload).filter(row => row && include(row)).map(row => {
+			const [raw, name, description] = map(row);
+			const address = hex(raw);
+			return { address, name: name ?? address, description,
+				search: [name, address, description].join(' ').toLowerCase(), order: address ? BigInt(address) : -1n };
+		}).sort((a, b) => compareAddress(a.order, b.order));
+		detail.querySelector('.count').textContent = entries.length;
+		const previousFilter = body.querySelector('input')?.value ?? '';
+		body.innerHTML = '<input type="search" aria-label="Filter entries" placeholder="Filter entries">'
+			+ '<div class="sidebar-rows"></div><div class="sidebar-pager panel-bar"><button type="button" data-page="-1">‹</button><span></span><button type="button" data-page="1">›</button></div>';
+		const filter = body.querySelector('input');
+		filter.value = previousFilter;
+		let page = 0;
+		const update = () => sidebarRows(detail, entries, filter.value, page);
+		filter.oninput = () => { page = 0; update(); };
+		body.querySelectorAll('[data-page]').forEach(button => {
+			button.onclick = () => { page += Number(button.dataset.page); update(); };
+		});
+		update();
+	}).catch(error => {
+		if (revision !== sessionRevision) return;
+		state.sidebar.delete(id);
+		body.innerHTML = message(error.message);
+		report(error);
+	});
+	state.sidebar.set(id, pending);
+	return pending;
+}
+
+async function refreshSession({ reset = false } = {}) {
+	const revision = ++sessionRevision;
+	const [info, offset, palette, options, theme] = await Promise.all([
+		json('ij'), command('?v $$'), json('ecj'), command('e asm.;e io.;e cmd.'), command('eco.')
+	]);
+	if (revision !== sessionRevision) return;
+	state.info = info || {};
+	state.palette = palette || {};
+	state.syntaxTheme = theme.trim();
+	state.options = new Map(options.split('\n').flatMap(line => {
+		const match = line.match(/^([\w.]+) = (.*)$/);
+		return match ? [[match[1], { name: match[1], value: match[2] }]] : [];
+	}));
+	state.fullConfig = false;
+	applyDisplayOptions();
+	const file = info?.core?.file || '';
+	if (reset || file !== state.file) {
+		state.history = [];
+		state.cursor = -1;
+	}
+	state.file = file;
+	$('binary-name').textContent = file.split(/[\\/]/).pop() || 'radare2 session';
+	$('binary-name').title = file;
+	const { arch, bits } = info?.bin || {};
+	const shownBits = bits || state.options.get('asm.bits')?.value;
+	$('session-status').textContent = [arch || state.options.get('asm.arch')?.value,
+		shownBits ? shownBits + '-bit' : '', info?.core?.format].filter(Boolean).join(' · ');
+	const fields = { ...info?.core, ...info?.bin };
+	$('information').querySelector('.detail-body').innerHTML = '<dl class="info-grid">' + Object.entries(fields)
+		.filter(([, value]) => value != null && value !== '' && typeof value !== 'object')
+		.map(([key, value]) => '<dt>' + esc(key) + '</dt><dd>' + esc(['baddr', 'laddr'].includes(key) ? hex(value) || value : value)
+			+ '</dd>').join('') + '</dl>';
+	recordAddress(hex(offset.trim()) || '0x0');
+	applyPalette();
+	state.sidebar.clear();
+	for (const config of sidebars) {
+		const detail = $(config[0]);
+		if (detail.open) void loadSidebar(config);
+		else detail.querySelector('.count').textContent = '';
+	}
+	selectView(state.view);
+}
+
+function refreshAfterEdit() {
+	for (const config of sidebars) {
+		state.sidebar.delete(config[0]);
+		if ($(config[0]).open) void loadSidebar(config);
+	}
+	renderView();
+}
+
+function setConsole(visible) {
+	$('console_panel').hidden = !visible;
+	$('console-split').hidden = !visible;
+	$('console-toggle').setAttribute('aria-expanded', visible);
+	(visible ? $('command') : $('console-toggle')).focus();
+}
+
+function bindResize(id, property, direction, vertical = false) {
+	const split = $(id);
+	const measure = event => vertical ? event.clientY : event.clientX;
+	const size = () => parseInt(getComputedStyle(root).getPropertyValue(property), 10);
+	const update = value => {
+		const max = vertical ? innerHeight * .45 : Math.min(440, innerWidth * .4);
+		const width = Math.round(Math.max(vertical ? 76 : 110, Math.min(max, value)));
+		root.style.setProperty(property, width + 'px');
+		split.setAttribute('aria-valuenow', width);
+	};
+	split.addEventListener('pointerdown', event => {
+		if (event.button !== 0) return;
+		const start = measure(event);
+		const initial = size();
+		split.setPointerCapture(event.pointerId);
+		split.classList.add('dragging');
+		split.onpointermove = move => update(initial + direction * (measure(move) - start));
+	});
+	split.addEventListener('lostpointercapture', () => {
+		split.onpointermove = null;
+		split.classList.remove('dragging');
+	});
+	split.addEventListener('keydown', event => {
+		const keys = vertical ? ['ArrowUp', 'ArrowDown'] : ['ArrowLeft', 'ArrowRight'];
+		const index = keys.indexOf(event.key);
+		if (index === -1) return;
+		event.preventDefault();
+		update(size() + (index ? 16 : -16) * direction);
+	});
+	split.setAttribute('aria-valuenow', size());
+}
+
+function bindWorkspace() {
+	$('view-tabs').innerHTML = Array.from(views, ([id, [label]]) =>
+		`<button type="button" role="tab" id="tab-${id}" data-tab="${id}" aria-controls="center_panel" tabindex="-1">${label}</button>`
+	).join('');
+	$('view-tabs').onclick = event => {
+		const id = event.target.dataset.tab;
+		if (id && id !== state.view) selectView(id);
+	};
+	$('view-tabs').onkeydown = event => {
+		const tabs = Array.from(views.keys());
+		const current = tabs.indexOf(state.view);
+		const next = { ArrowLeft: current - 1, ArrowRight: current + 1, Home: 0, End: tabs.length - 1 }[event.key];
+		if (next == null) return;
+		event.preventDefault();
+		selectView(tabs[(next + tabs.length) % tabs.length], true);
+	};
+	$('navigation-lists').innerHTML = sidebars.filter(([id]) => id !== 'sections').map(([id, label]) =>
+		`<details name="browse" id="${id}" ${id === 'functions' ? 'open' : ''}><summary>${label}<span class="count"></span></summary><div class="detail-body"></div></details>`
+	).join('');
+	$('sections').querySelector('summary').insertAdjacentHTML('beforeend', '<span class="count"></span>');
+	for (const config of sidebars) {
+		$(config[0]).ontoggle = event => {
+			if (event.target.open && state.address) void loadSidebar(config);
+		};
+	}
+	$('notes').ontoggle = () => { if ($('notes').open) run(loadNotes); };
+	$('save-notes').onclick = () => run(saveNotes);
+	$('seek-form').onsubmit = event => {
+		event.preventDefault();
+		run(() => seek($('address').value, ['hex', 'decompiler'].includes(state.view) ? state.view : 'disasm'));
+	};
+	$('back').onclick = () => run(() => historyMove(-1));
+	$('forward').onclick = () => run(() => historyMove(1));
+	$('refresh').onclick = () => run(refreshSession);
+	$('analyze').onclick = () => run(async () => {
+		$('analyze').disabled = true;
+		setStatus('Analyzing…');
+		try {
+			await command('aa');
+			await refreshSession();
+			setStatus('Analysis complete');
+		} finally {
+			$('analyze').disabled = false;
 		}
 	});
+	document.addEventListener('click', event => {
+		if (!$('context-menu').contains(event.target)) $('context-menu').hidden = true;
+		const target = event.target.closest('[data-address], [data-history], [data-collapse], [data-show]');
+		if (!target) return;
+		const { address, view, history, collapse, show } = target.dataset;
+		if (address) run(() => seek(address, view, undefined, target.hasAttribute('data-location')));
+		if (history != null) run(() => seek(state.history[Number(history)], state.view, Number(history)));
+		if (collapse || show) {
+			const side = collapse || show;
+			if (show && narrowWorkspace.matches) workspace.classList.add('hide-' + (show === 'navigation' ? 'inspector' : 'navigation'));
+			workspace.classList.toggle('hide-' + side, Boolean(collapse));
+			(collapse ? workspace.querySelector(`[data-show="${side}"]`) : workspace.querySelector(`[data-collapse="${side}"]`)).focus();
+		}
+	});
+	document.addEventListener('keydown', event => {
+		if (event.key === 'Escape' && !$('context-menu').hidden) {
+			$('context-menu').hidden = true;
+			return;
+		}
+		if (event.altKey && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+			event.preventDefault();
+			run(() => historyMove(event.key === 'ArrowLeft' ? -1 : 1));
+			return;
+		}
+		if (event.ctrlKey || event.metaKey || event.altKey || event.target.closest('input, textarea, select, [contenteditable]')) return;
+		if (event.key === 'g') {
+			event.preventDefault();
+			$('address').focus();
+			$('address').select();
+		} else if (state.view === 'disasm') {
+			disasmKeys(event);
+		}
+	});
+	const collapseNarrowPanes = () => {
+		if (narrowWorkspace.matches) workspace.classList.add('hide-navigation', 'hide-inspector');
+	};
+	narrowWorkspace.addEventListener('change', collapseNarrowPanes);
+	collapseNarrowPanes();
+	for (const [id, property, direction, vertical] of [
+		['navigation-split', '--nav-width', 1], ['inspector-split', '--inspector-width', -1],
+		['console-split', '--console-height', -1, true]
+	]) bindResize(id, property, direction, vertical);
+}
 
-	// jquery.layout's resizePaneAccordions callback plugin is not part of the
-	// bundled build, so refresh the accordions ourselves whenever a side pane
-	// changes size (window resize included)
-	var resizeAccordions = function() {
-		$('#accordion1, #accordion2').each(function() {
-			if ($(this).data('ui-accordion')) $(this).accordion('refresh');
+function bindConsole() {
+	const commands = [];
+	let index = 0;
+	$('console-toggle').onclick = () => setConsole($('console_panel').hidden);
+	$('close-console').onclick = () => setConsole(false);
+	$('clear-console').onclick = () => { $('cmd_output').textContent = ''; };
+	$('command').onkeydown = event => {
+		if (!['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+		event.preventDefault();
+		index = Math.max(0, Math.min(commands.length, index + (event.key === 'ArrowUp' ? -1 : 1)));
+		event.target.value = commands[index] ?? '';
+	};
+	$('console-form').onsubmit = event => {
+		event.preventDefault();
+		const input = $('command');
+		const text = input.value.trim();
+		input.value = '';
+		if (!text) {
+			run(refreshSession);
+			return;
+		}
+		commands.push(text);
+		index = commands.length;
+		run(async () => {
+			const output = $('cmd_output');
+			const result = await command(text);
+			output.append(document.createTextNode('> ' + text + '\n' + result + (result.endsWith('\n') ? '' : '\n')));
+			output.scrollTop = output.scrollHeight;
+			const address = hex((await command('?v $$')).trim());
+			if (address && address !== state.address) {
+				recordAddress(address);
+				renderView();
+			}
 		});
 	};
+}
 
-	// Layout
-	myLayout = $('body').layout({
-		west__size:     200,
-		east__size:     200,
-		south__size:    200,
-		north__resizable: false,
-		center__onresize: function() {if (r2ui._dis.display == 'graph' && r2ui._dis.minimap) update_minimap();},
-		west__onresize:   resizeAccordions,
-		east__onresize:   resizeAccordions
-	});
-	// myLayout.disableClosable("north", true);
-	$('#accordion1').accordion({ heightStyle:  'fill' });
-	$('#accordion2').accordion({ heightStyle:  'fill' });
-
-	// Boot r2 analysis, settings, ....
-	r2.update_flags();
-	r2.analAll();
-	r2.load_mmap();
-	r2ui.load_colors();
-	apply_theme();
-	r2.load_settings();
-	load_binary_details();
-
-	// Create panels
-	var disasm_panel = new DisasmPanel();
-	var decompiler_panel = new DecompilerPanel();
-	var comments_panel = new CommentsPanel();
-	var hex_panel = new HexPanel();
-	var entropy_panel = new EntropyPanel();
-	var strings_panel = new StringsPanel();
-	var types_panel = new TypesPanel();
-	var settings_panel = new SettingsPanel();
-	var projects_panel = new ProjectsPanel();
-	var logs_panel = new LogsPanel();
-	r2ui._ent = entropy_panel;
-	r2ui._dis = disasm_panel;
-	r2ui._dec = decompiler_panel;
-	r2ui._cmt = comments_panel;
-	r2ui._str = strings_panel;
-	r2ui._typ = types_panel;
-	r2ui._set = settings_panel;
-	r2ui._hex = hex_panel;
-	r2ui._prj = projects_panel;
-	r2ui._log = logs_panel;
-
-	// For enyo compatibility
-	r2ui.ra = {};
-	r2ui.mp = {};
-	r2ui.ra.getIndex = function() {};
-	r2ui.ra.setIndex = function() {};
-	r2ui.mp.openPage = function() {};
-
-	var console_history = [];
-	var console_history_idx = 0;
-
-	// Handle commands in console
-	$('#command').keypress(function(inEvent) {
-		var key = inEvent.keyCode || inEvent.charCode || inEvent.which || 0;
-		if (key === 13) {
-			var cmd = inEvent.target.value.trim();
-			var reloadUI = cmd == '';
-
-			console_history[console_history.length] = cmd;
-			console_history_idx += 1;
-			/* empty input reloads UI */
-			if (cmd != '') {
-				if (r2ui.console_lang == 'r2') {
-					r2.cmd(inColor(cmd), function(x) {
-						var old_value = $('#cmd_output').text();
-						$('#cmd_output').html(old_value + '\n> ' + cmd + '\n' + x);
-						$('#cmd_output').scrollTo($('#cmd_output')[0].scrollHeight);
-					});
-					if (cmd.indexOf('s ') === 0) {
-						r2ui.history_push(r2ui._dis.selected_offset);
-					}
-				} else if (r2ui.console_lang == 'js') {
-					x = eval(cmd);
-					var old_value = $('#cmd_output').text();
-					$('#cmd_output').html(old_value + '\n> ' + cmd + '\n' + x);
-					$('#cmd_output').scrollTo($('#cmd_output')[0].scrollHeight);
-				}
-			}
-			inEvent.target.value = '';
-			/* if command starts with :, do not reload */
-			if (reloadUI && r2ui.console_lang == 'r2') {
-				r2.load_settings();
-				r2ui.load_colors();
-				update_binary_details();
-				r2ui.seek('$$', false);
-				scroll_to_element(r2ui._dis.selected);
-			}
-		}
-	});
-
-	$('input').bind('keydown', function(e) {
-			if (e.keyCode == '38' || e.keyCode == '40') {
-				e.preventDefault();
-			}
-		});
-	$('#command').keydown(function(inEvent) {
-		var key = inEvent.keyCode || inEvent.charCode || inEvent.which || 0;
-		if (key === 40) {
-			console_history_idx++;
-			if (console_history_idx > console_history.length - 1) console_history_idx = console_history.length;
-			inEvent.target.value = console_history[console_history_idx] === undefined ? '' : console_history[console_history_idx];
-		}
-		if (key === 38) {
-			console_history_idx--;
-			if (console_history_idx < 0) console_history_idx = 0;
-			inEvent.target.value = console_history[console_history_idx] === undefined ? '' : console_history[console_history_idx];
-		}
-	});
-
-	// Console menu
-	$('#console_panel').contextmenu({
-		menu: [
-			{title: 'clear buffer<kbd></kbd>', cmd: 'clearbuffer'},
-			{title: 'switch r2/JS<kbd>s</kbd>', cmd: 'switchlang'}
-		],
-		preventSelect: true,
-		taphold: true,
-		preventContextMenuForPopup: true,
-		show: false,
-		select: function(event, ui) {
-			$(document).contextmenu('close');
-			switch (ui.cmd) {
-				case 'clearbuffer': $('#cmd_output').html(''); break;
-				case 'switchlang': r2ui.toggle_console_lang(); break;
-			}
-		}
-	});
-
-	// Project notes
-	r2.cmdj('Pnj', function(x) {
-		if (x !== null) $('#pnotes').html(atob(x));
-	});
-	$('#pnotes').donetyping(function() {
-		r2.cmd('Pnj ' + btoa($('#pnotes').val()));
-		r2.cmd('Po', function(x) {
-			if (x === '') {
-			alert('Notes won\'t be persited until a project is opened. Use Project\'s tab or \'Ps name\' to save current project');
-			}
-		});
-	});
-
-	$('#switch_button').click(function() {do_switchview();});
-
-	// Render Disasm Panel
-	r2ui._dis.render();
+bindWorkspace();
+bindConsole();
+setChromeTheme(localStorage.getItem('r2.panels.theme') || 'dark');
+setStatus('Connecting to radare2…');
+run(async () => {
+	await refreshSession();
+	setStatus('');
 });
-
-function scroll_to_element(element) {
-	if (element === undefined || element === null) return;
-	var top = Math.max(0, element.documentOffsetTop() - (window.innerHeight / 2));
-	$('#center_panel').scrollTo(top, {axis: 'y'});
-	r2ui._dis.scroll_offset = top;
-}
-
-function store_scroll_offset() {
-	r2ui._dis.scroll_offset = $('#center_panel').scrollTop();
-}
-function scroll_to_last_offset() {
-	if (r2ui._dis.scroll_offset !== null) $('#center_panel').scrollTo(r2ui._dis.scroll_offset, {axis: 'y'});
-}
-
-function load_binary_details() {
-	// <div id="symbols"></div>
-	r2.cmdj('isj', function(x) {
-		render_symbols(x);
-	});
-	// <div id="functions"></div>
-	r2.cmdj('aflj', function(x) {
-		render_functions(x);
-	});
-	// <div id="imports"></div>
-	r2.cmdj('iij', function(x) {
-		render_imports(x);
-	});
-	// <div id="relocs"></div>
-	r2.cmdj('irj', function(x) {
-		render_relocs(x);
-	});
-	// <div id="flags"></div>
-	// TODO: replace with individual fetches of spaces so we can add a class saying what type of flag it is (for renaming)
-	r2.cmdj('fs *;fj', function(x) {
-		render_flags(x);
-	});
-	// <div id="information"></div>
-	r2.cmd('i', function(x) {
-		$('#information').html('<pre>' + x + '</pre>');
-	});
-	// <div id="sections"></div>
-	r2.cmdj('iSj', function(x) {
-		render_sections(x);
-	});
-	render_history();
-}
-
-function update_binary_details() {
-	// <div id="symbols"></div>
-	r2.cmdj('isj', function(x) {
-		render_symbols(x);
-	});
-	// <div id="functions"></div>
-	r2.cmdj('aflj', function(x) {
-		render_functions(x);
-	});
-	// <div id="imports"></div>
-	r2.cmdj('iij', function(x) {
-		render_imports(x);
-	});
-	// <div id="relocs"></div>
-	r2.cmdj('irj', function(x) {
-		render_relocs(x);
-	});
-	// <div id="flags"></div>
-	// TODO: replace with individual fetches of spaces so we can add a class saying what type of flag it is (for renaming)
-	r2.cmdj('fs *;fj', function(x) {
-		render_flags(x);
-	});
-	render_history();
-}
-
-function render_functions(functions) {
-	var imports = null;
-	r2.cmdj('iij', function(x) {
-		imports = x;
-	});
-	var fcn_data = [];
-	for (var i in functions) {
-		var f = functions[i];
-		if (f.name !== undefined) {
-			var is_import = false;
-			for (var k in imports) if (f.addr === imports[k].plt) is_import = true;
-			if (is_import) continue;
-			var fd = {
-				offset: f.addr,
-				label: '<span class=\'flag function addr addr_' + '0x' + f.addr.toString(16) + '\'>' + f.name + '</span>',
-				children: [{label: 'offset: ' + '0x' + f.addr.toString(16)},  {label: 'size: ' + f.size}]
-			};
-			if (f.callrefs && f.callrefs.length > 0) {
-				var xrefs = {label: 'xrefs:', children: []};
-				for (var j in f.callrefs) {
-					xrefs.children[xrefs.children.length] = '<span class=\'xref addr addr_0x' + f.callrefs[j].addr.toString(16)  + '\'>0x' + f.callrefs[j].addr.toString(16) + '</span> (' + (f.callrefs[j].type == 'C' ? 'call' : 'jump') + ')';
-				}
-				fd.children[fd.children.length] = xrefs;
-			}
-			fcn_data[fcn_data.length] = fd;
-		}
-	}
-	fcn_data = fcn_data.sort(function(a, b) {return a.offset - b.offset;});
-	$('#functions').tree({data: [],selectable: false,slide: false,useContextMenu: false, autoEscape: false});
-	$('#functions').tree('loadData', fcn_data);
-	$('#functions_label').html('Functions <span class=\'right_label\'>' + fcn_data.length + '</span>');
-}
-
-function render_imports(imports) {
-	var imp_data = [];
-	for (var i in imports) {
-		var f = imports[i];
-		if (f.name !== undefined) {
-			var id = {
-				label: '<span class=\'flag import addr addr_' + '0x' + f.plt.toString(16) + '\'>' + f.name + '</span>',
-				children: [{label: 'plt: ' + '0x' + f.plt.toString(16)}, {label: 'ord: ' + i}]
-			};
-			imp_data[imp_data.length] = id;
-		}
-	}
-	$('#imports').tree({data: [],selectable: false,slide: false,useContextMenu: false, autoEscape: false});
-	$('#imports').tree('loadData', imp_data);
-	$('#imports_label').html('Imports <span class=\'right_label\'>' + imp_data.length + '</span>');
-}
-
-function render_symbols(symbols) {
-	var data = [];
-	for (var i in symbols) {
-		var s = symbols[i];
-		var sd = {
-			offset: s.vaddr,
-			label: '<span class=\'flag symbol addr addr_' + '0x' + s.vaddr.toString(16) + '\'>' + s.name + '</span>',
-			children: [{label: 'offset: ' + '0x' + s.vaddr.toString(16)}, {label: 'size: ' + s.size}] };
-		data[data.length] = sd;
-	}
-	data = data.sort(function(a, b) {return a.offset - b.offset;});
-	$('#symbols').tree({data: data,selectable: false,slide: false,useContextMenu: false, autoEscape: false});
-	$('#symbols_label').html('Symbols <span class=\'right_label\'>' + data.length + '</span>');
-}
-function render_relocs(relocs) {
-	var data = [];
-	for (var i in relocs) {
-		var r = relocs[i];
-		var rd = {
-			offset: r.vaddr,
-			label: '<span class=\'flag reloc addr addr_' + '0x' + r.vaddr.toString(16) + '\'>' + r.name + '</span>',
-			children: [{label: 'offset: ' + '0x' + r.vaddr.toString(16)}, {label: 'type: ' + r.type}] };
-		data[data.length] = rd;
-	}
-	data = data.sort(function(a, b) {return a.offset - b.offset;});
-	$('#relocs').tree({data: [],selectable: false,slide: false,useContextMenu: false, autoEscape: false});
-	$('#relocs').tree('loadData', data);
-	$('#relocs_label').html('Relocs <span class=\'right_label\'>' + data.length + '</span>');
-}
-function render_flags(flags) {
-	var data = [];
-	for (var i in flags) {
-		var f = flags[i];
-		var fd = {
-			offset: f.addr,
-			label: '<span class=\'flag addr addr_' + '0x' + f.addr.toString(16) + '\'>' + f.name + '</span>',
-			children: [{label: 'offset: ' + '0x' + f.addr.toString(16)}, {label: 'size: ' + f.size}] };
-		data[data.length] = fd;
-	}
-	data = data.sort(function(a, b) {return a.offset - b.offset;});
-	$('#flags').tree({data: [],selectable: false,slide: false,useContextMenu: false, autoEscape: false});
-	$('#flags').tree('loadData', data);
-	$('#flags_label').html('Flags <span class=\'right_label\'>' + data.length + '</span>');
-}
-function render_sections(sections) {
-	var data = [];
-	for (var i in sections) {
-		var f = sections[i];
-		var fd = {
-			offset: f.paddr,
-			label: '0x' + f.vaddr.toString(16) + ': ' + f.name,
-			children: [
-				{label: 'vaddr: ' + '0x' + f.vaddr.toString(16)},
-				{label: 'paddr: ' + '0x' + f.paddr.toString(16)},
-				{label: 'flags: ' + f.flags},
-				{label: 'size: ' + f.size},
-				{label: 'vsize: ' + f.vsize}
-			]
-		};
-		data[data.length] = fd;
-	}
-	data = data.sort(function(a, b) {return a.offset - b.offset;});
-	$('#sections').tree({data: [],selectable: false,slide: false,useContextMenu: false});
-	$('#sections').tree('loadData', data);
-	$('#sections_label').html('Sections <span class=\'right_label\'>' + data.length + '</span>');
-}
-function render_history() {
-	var html = '<div>';
-	for (var i in r2ui.history) {
-		if (i > r2ui.history_idx - 8 && i < r2ui.history_idx + 3) {
-			var flag = r2.get_flag_names(r2ui.history[i]);
-			if (flag.length > 0) flag = flag[0];
-			else flag = r2ui.history[i];
-			if (i == r2ui.history_idx - 1) html += ' &gt; <span class=\'history history_idx addr addr_' + r2ui.history[i] + ' history_idx_' + i + '\'>' + flag + '</span>';
-			else html += ' &gt;  <span class=\'history addr addr_' + r2ui.history[i] + ' history_idx_' + i + '\'>' + flag + '</span>';
-		}
-	}
-	html += '</div>';
-	$('#history').html(html);
-
-}

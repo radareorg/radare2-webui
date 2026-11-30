@@ -50,6 +50,12 @@ You can run one of the UI by typing the following command with: `enyo`, `m`, `p`
 $ r2 -q -e http.ui=<UI> -c=H /bin/ls
 ```
 
+For a local Panels build, run `make panel` followed by `make runp`. Panels opens
+at the current seek using the session’s existing analysis. Select **Analyze** to
+run `aa` when you need function discovery, or **Refresh** to pick up changes
+made in the r2 session. In **Settings**, the **Interface** and **Syntax palette**
+controls adjust the layout and disassembly colors independently.
+
 # Uninstall
 
 To uninstall an UI, you can use this command.

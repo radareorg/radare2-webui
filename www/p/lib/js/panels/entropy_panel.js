@@ -1,67 +1,78 @@
-// ENTROPY PANEL
-//
-// Renders `p=ej` (Shannon entropy per block) as an SVG bar chart:
-// single hue, y axis in bits per byte, hover tooltip, click a bar to seek.
+async function renderEntropy(container, signal) {
+	const maps = list(await json('omj', signal)).filter(map => hex(map.from) && hex(map.to));
+	signal.throwIfAborted();
+	const length = BigInt(state.info.core?.size || 0);
+	if (!maps.length && length > 0n) maps.push({ from: 0, to: length - 1n, name: 'File' });
+	if (!maps.length) {
+		container.innerHTML = message('No mapped region to sample.');
+		return;
+	}
+	const address = BigInt(state.address);
+	const selected = maps.findIndex(map => BigInt(map.from) <= address && address <= BigInt(map.to));
+	container.innerHTML = '<div class="panel-bar"><label>Region <select id="entropy-region">'
+		+ maps.map((map, i) => `<option value="${i}" ${i === Math.max(0, selected) ? 'selected' : ''}>${esc(map.name || 'Map')} · ${hex(map.from)}–${hex(map.to)}</option>`).join('')
+		+ '</select></label><span id="entropy-status" class="muted"></span></div><div class="panel-body" id="entropy-result"></div>';
+	let generation = 0;
+	const load = async () => {
+		const current = ++generation;
+		const map = maps[Number($('entropy-region').value)];
+		const start = BigInt(map.from);
+		const size = BigInt(map.to) - start + 1n;
+		const maximum = 8388608n;
+		const length = size > maximum ? maximum : size;
+		$('entropy-result').textContent = 'Sampling…';
+		$('entropy-status').textContent = '';
+		const data = await json('p=ej ' + Math.min(Number(length), 160) + ' ' + length + ' @ ' + hex(start), signal);
+		signal.throwIfAborted();
+		if (current !== generation) return;
+		drawEntropy($('entropy-result'), list(data?.entropy));
+		$('entropy-status').textContent = data?.blocksize
+			? data.blocksize.toLocaleString() + ' bytes per bar' + (size > maximum ? ' · first 8 MiB' : '') : '';
+	};
+	$('entropy-region').onchange = () => run(load);
+	await load();
+}
 
-var EntropyPanel = function() {
-};
-
-EntropyPanel.prototype.render = function() {
-	r2ui.selected_panel = 'Entropy';
-	var self = this;
-	r2.cmdj('p=ej 160|', function(x) {
-		if (x === null || x === undefined || !x.entropy || x.entropy.length === 0) {
-			$('#entropy_tab').html('<div class="entropy_title">No entropy data</div>');
-			return;
-		}
-		self.draw(x);
+function drawEntropy(container, samples) {
+	if (!samples.length) {
+		container.textContent = 'No entropy samples returned by radare2.';
+		return;
+	}
+	const left = 28;
+	const floor = 218;
+	const height = 200;
+	const width = 930;
+	const step = width / samples.length;
+	const grid = [0, 2, 4, 6, 8].map(tick => {
+		const y = floor - tick * height / 8;
+		return `<line x1="${left}" y1="${y}" x2="${left + width}" y2="${y}"/><text x="0" y="${y + 4}">${tick}</text>`;
 	});
-};
-
-EntropyPanel.prototype.draw = function(data) {
-	var e = data.entropy;
-	var W = 960, H = 300, padL = 34, padR = 10, padT = 12, padB = 32;
-	var plotW = W - padL - padR, plotH = H - padT - padB;
-	var n = e.length;
-	var step = plotW / n;
-	var bw = Math.max(1, step - 2);
-	var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="entropy_svg">';
-	for (var b = 0; b <= 8; b += 2) {
-		var gy = padT + plotH - (b / 8) * plotH;
-		svg += '<line x1="' + padL + '" y1="' + gy + '" x2="' + (W - padR) +
-			'" y2="' + gy + '" class="entropy_grid"/>';
-		svg += '<text x="' + (padL - 6) + '" y="' + (gy + 3) +
-			'" text-anchor="end" class="entropy_axis">' + b + '</text>';
-	}
-	for (var i = 0; i < n; i++) {
-		var v = e[i].value / 255;
-		var bh = Math.max(1, v * plotH);
-		var addr = '0x' + e[i].addr.toString(16);
-		svg += '<rect x="' + (padL + i * step) + '" y="' + (padT + plotH - bh) +
-			'" width="' + bw + '" height="' + bh + '" rx="1" class="entropy_bar"' +
-			' data-addr="' + addr + '" data-bits="' + (v * 8).toFixed(2) + '"/>';
-	}
-	var labels = [0, n >> 1, n - 1];
-	for (var li in labels) {
-		var i2 = labels[li];
-		var anchor = i2 === 0 ? 'start' : (i2 === n - 1 ? 'end' : 'middle');
-		svg += '<text x="' + (padL + i2 * step + step / 2) + '" y="' + (H - 12) +
-			'" text-anchor="' + anchor + '" class="entropy_axis">0x' +
-			e[i2].addr.toString(16) + '</text>';
-	}
-	svg += '</svg>';
-	$('#entropy_tab').html('<div class="entropy_panel">' +
-		'<div class="entropy_title">Entropy in bits per byte, one bar per ' +
-		data.blocksize + ' bytes. Click a bar to seek.</div>' + svg +
-		'<div id="entropy_tip" class="entropy_tip" style="display:none"></div></div>');
-	$('#entropy_tab .entropy_bar').on('mousemove', function(ev) {
-		$('#entropy_tip').show().css({left: ev.clientX + 14, top: ev.clientY - 26})
-			.text($(this).data('addr') + ' — ' + $(this).data('bits') + ' bits');
-	}).on('mouseleave', function() {
-		$('#entropy_tip').hide();
-	}).on('click', function() {
-		$('#entropy_tip').hide();
-		r2ui.seek($(this).data('addr'), true);
-		$('#main_panel').tabs('option', 'active', 0);
+	const bars = samples.map((sample, i) => {
+		const ratio = Math.max(0, Math.min(1, Number(sample.value) / 255));
+		if (!Number.isFinite(ratio)) return '';
+		const h = Math.max(1, ratio * height);
+		const address = hex(sample.addr);
+		const label = `${address} · ${(ratio * 8).toFixed(2)} bits per byte`;
+		return `<rect x="${left + i * step}" y="${floor - h}" width="${step}" height="${h}" data-address="${address}" data-view="hex" aria-label="${label}"><title>${label}</title></rect>`;
 	});
-};
+	container.innerHTML = '<p class="muted">Shannon entropy in bits per byte. Select a bar to inspect its bytes.</p>'
+		+ '<svg class="entropy-chart" viewBox="0 0 975 249" aria-label="Entropy by address">'
+		+ grid.join('') + bars.join('') + '<text x="28" y="240">' + hex(samples[0].addr) + '</text>'
+		+ '<text x="958" y="240" text-anchor="end">' + hex(samples.at(-1).addr) + '</text></svg>';
+	const rectangles = [...container.querySelectorAll('rect[data-address]')];
+	if (rectangles.length) rectangles[0].setAttribute('tabindex', '0');
+	container.querySelector('svg').onkeydown = event => {
+		const i = rectangles.indexOf(event.target);
+		if (i < 0) return;
+		if (event.key === 'Enter' || event.key === ' ') run(() => seek(event.target.dataset.address, 'hex'));
+		else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+			const next = rectangles[i + (event.key === 'ArrowLeft' ? -1 : 1)];
+			if (next) {
+				event.target.setAttribute('tabindex', '-1');
+				next.setAttribute('tabindex', '0');
+				next.focus();
+			}
+		} else return;
+		event.preventDefault();
+	};
+}
