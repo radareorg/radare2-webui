@@ -66,6 +66,13 @@ macos/build/r2webui.app/Contents/MacOS/r2webui /bin/ls /bin/cat
 The application bundle is `macos/build/r2webui.app`. It can be moved elsewhere;
 its web assets live in `Contents/Resources/webui`. `r2` must remain installed.
 Finder launches also search Homebrew and `~/.local/bin` for r2.
+
+Run `make -C macos user-install` to install `r2webui.app` in `~/Applications`,
+or `make -C macos install` to install it in `/Applications`. Use
+`make -C macos user-uninstall` or `make -C macos uninstall` to remove the
+corresponding bundle. Set `USER_APPLICATIONS_DIR` or `APPLICATIONS_DIR` to
+override the destination, or set `DESTDIR` to stage the bundle under another root.
+
 The macOS title bar uses black for Tiles and white for Material, with native
 control colors adjusted to match. Changing frontends updates the title bar.
 

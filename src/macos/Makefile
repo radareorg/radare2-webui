@@ -1,13 +1,15 @@
 SWIFTC = swiftc
 BUILD = build
 APP = $(BUILD)/r2webui.app
+APPLICATIONS_DIR ?= /Applications
+USER_APPLICATIONS_DIR ?= $(HOME)/Applications
 BIN = $(APP)/Contents/MacOS/r2webui
 WEBUI_DIR = $(APP)/Contents/Resources/webui
 ICON = $(APP)/Contents/Resources/r2webui.icns
 SWIFTFLAGS ?= -O -target $(shell uname -m)-apple-macosx11.0
 export CLANG_MODULE_CACHE_PATH := $(abspath $(BUILD)/module-cache)
 
-.PHONY: all run clean check check-ui
+.PHONY: all run clean check check-ui install uninstall user-install user-uninstall
 all: $(BIN) $(ICON) webui
 $(ICON): ../assets/icons/r2webui.icns
 	mkdir -p $(APP)/Contents/Resources
@@ -18,6 +20,14 @@ $(BIN): App.swift Main.swift Session.swift Info.plist
 	cp Info.plist $(APP)/Contents/Info.plist
 run: all
 	$(BIN) $(FILE)
+install: all
+	ditto "$(APP)" "$(DESTDIR)$(APPLICATIONS_DIR)/$(notdir $(APP))"
+uninstall:
+	rm -rf "$(DESTDIR)$(APPLICATIONS_DIR)/$(notdir $(APP))"
+user-install: all
+	ditto "$(APP)" "$(DESTDIR)$(USER_APPLICATIONS_DIR)/$(notdir $(APP))"
+user-uninstall:
+	rm -rf "$(DESTDIR)$(USER_APPLICATIONS_DIR)/$(notdir $(APP))"
 $(BUILD)/session-test: Session.swift SessionTest.swift
 	mkdir -p $(BUILD)
 	$(SWIFTC) $(SWIFTFLAGS) Session.swift SessionTest.swift -o $@
