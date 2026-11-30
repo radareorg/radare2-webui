@@ -1,14 +1,14 @@
 VALAC ?= valac
-PACKAGES = --pkg gtk4 --pkg webkitgtk-6.0 --pkg libsoup-3.0 --pkg posix
+PACKAGES = --pkg gtk4 --pkg webkitgtk-6.0 --pkg libsoup-3.0 --pkg json-glib-1.0 --pkg posix
 VALAFLAGS ?= -X -Os -X -s
 WEBUI_DIR = build/webui
 
 .PHONY: all run check clean
 all: build/r2webui webui
-build/r2webui: App.vala Session.vala
-	pkg-config --exists gtk4 webkitgtk-6.0 libsoup-3.0
+build/r2webui: App.vala Session.vala Connection.vala
+	pkg-config --exists gtk4 webkitgtk-6.0 libsoup-3.0 json-glib-1.0
 	mkdir -p build
-	$(VALAC) $(VALAFLAGS) $(PACKAGES) -o $@ Session.vala App.vala
+	$(VALAC) $(VALAFLAGS) $(PACKAGES) -o $@ $^
 run: all
 	./build/r2webui $(FILE)
 build/session-test: Session.vala SessionTest.vala

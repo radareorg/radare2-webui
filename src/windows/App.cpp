@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "Connection.h"
 #include "resource.h"
 
 using Microsoft::WRL::Callback;
@@ -22,6 +23,7 @@ constexpr UINT UrlCommand = 1010, ExitCommand = 1011, UiFirst = 1020, ThemeFirst
 constexpr UINT NewWindowCommand = 1040, OpenTabCommand = 1041, SelectTabFirst = 1050;
 constexpr UINT FullscreenCommand = 1060;
 constexpr UINT ZoomInCommand = 1070, ZoomOutCommand = 1071, ResetZoomCommand = 1072;
+constexpr UINT OpenRemoteCommand = 1080;
 constexpr UINT FileDropMessage = WM_APP + 1;
 
 static UINT shortcutCommand(UINT key) {
@@ -30,7 +32,7 @@ static UINT shortcutCommand(UINT key) {
     if (key >= '1' && key <= '9') return SelectTabFirst + key - '1';
     switch (key) {
     case 'N': return NewWindowCommand;
-    case 'O': return OpenButton;
+    case 'O': return GetKeyState(VK_SHIFT) & 0x8000 ? OpenRemoteCommand : OpenButton;
     case 'T': return OpenTabCommand;
     case 'W': return CloseButton;
     case 'R': return ReloadButton;
@@ -52,21 +54,6 @@ static std::wstring environment(const wchar_t *name) {
     return buffer.data();
 }
 
-// CommandLineToArgvW quoting, including embedded quotes and trailing slashes.
-static std::wstring quote(const std::wstring &value) {
-    std::wstring result = L"\"";
-    size_t slashes = 0;
-    for (wchar_t c : value) {
-        if (c == L'\\') { ++slashes; continue; }
-        result.append(slashes * (c == L'\"' ? 2 : 1), L'\\');
-        if (c == L'\"') result += L'\\';
-        result += c;
-        slashes = 0;
-    }
-    result.append(slashes * 2, L'\\');
-    return result + L'\"';
-}
-
 static std::wstring errorText(const wchar_t *message) {
     return std::wstring(message) + L" (Windows error " + std::to_wstring(GetLastError()) + L").";
 }
@@ -80,10 +67,8 @@ struct Settings {
     Settings() {
         std::wstring binary = environment(L"R2");
         if (binary.empty()) binary = L"r2.exe";
-        std::vector<wchar_t> path(32768);
-        DWORD length = SearchPathW(nullptr, binary.c_str(), L".exe", DWORD(path.size()), path.data(), nullptr);
-        if (!length || length >= path.size()) throw std::wstring(L"Cannot find radare2. Install r2 or set R2 to its executable path.");
-        executable = path.data();
+        executable = findExecutable(binary);
+        if (executable.empty()) throw std::wstring(L"Cannot find radare2. Install r2 or set R2 to its executable path.");
         ui = environment(L"R2_WEBUI_UI");
         if (ui.empty()) ui = L"t";
         if (ui.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::wstring::npos)
@@ -94,6 +79,7 @@ struct Settings {
             if (!fs::is_regular_file(fs::path(root) / ui / L"index.html"))
                 throw std::wstring(L"R2_WEBUI_ROOT must contain " + ui + L"/index.html.");
         } else {
+            std::vector<wchar_t> path(32768);
             GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
             for (fs::path base : {fs::path(path.data()).parent_path(), fs::current_path()}) {
                 for (int i = 0; i < 8 && root.empty(); ++i, base = base.parent_path()) {
@@ -218,13 +204,17 @@ struct Session {
 
 struct WindowState {
     HWND hwnd = nullptr;
-    Session session;
+    std::unique_ptr<Session> session;
+    ServerUrl server;
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> web;
     bool loaded = false;
     bool visible = true;
     std::wstring root, theme = L"default";
     std::wstring droppedFile;
+
+    void stopSession() { if (session) session->stop(); }
+    const std::wstring &initialUrl() const { return session ? session->uri : server.text; }
 };
 
 static void showError(HWND hwnd, const std::wstring &message) {
@@ -263,7 +253,7 @@ static void createWebView(const std::shared_ptr<WindowState> &state) {
             if (!state->hwnd) return S_OK;
             if (FAILED(result) || !environment) {
                 showError(state->hwnd, L"Cannot initialize WebView2. Install the Microsoft Edge WebView2 Evergreen Runtime.");
-                state->session.stop();
+                state->stopSession();
                 return S_OK;
             }
             HRESULT created = environment->CreateCoreWebView2Controller(state->hwnd,
@@ -272,14 +262,14 @@ static void createWebView(const std::shared_ptr<WindowState> &state) {
                     if (!state->hwnd) { if (controller) controller->Close(); return S_OK; }
                     if (FAILED(result) || !controller) {
                         showError(state->hwnd, L"Cannot create the browser control.");
-                        state->session.stop();
+                        state->stopSession();
                         return S_OK;
                     }
                     state->controller = controller;
                     controller->put_IsVisible(state->visible);
                     if (FAILED(controller->get_CoreWebView2(&state->web))) {
                         showError(state->hwnd, L"Cannot access the browser control.");
-                        state->session.stop();
+                        state->stopSession();
                         return S_OK;
                     }
                     std::weak_ptr<WindowState> weak = state;
@@ -323,7 +313,7 @@ static void createWebView(const std::shared_ptr<WindowState> &state) {
                             if (FAILED(args->get_Source(&raw))) return S_OK;
                             std::wstring source = raw;
                             CoTaskMemFree(raw);
-                            if (source.find(state->session.origin + L"/") != 0) return S_OK;
+                            if (!state->server.matches(source)) return S_OK;
                             if (FAILED(args->TryGetWebMessageAsString(&raw))) return S_OK;
                             std::wstring message = raw;
                             CoTaskMemFree(raw);
@@ -354,11 +344,10 @@ static void createWebView(const std::shared_ptr<WindowState> &state) {
                             auto state = weak.lock();
                             if (!state) { args->put_Cancel(TRUE); return S_OK; }
                             LPWSTR raw = nullptr;
-                            if (SUCCEEDED(args->get_Uri(&raw))) {
-                                std::wstring uri = raw;
-                                CoTaskMemFree(raw);
-                                if (uri.find(state->session.origin + L"/") != 0 && uri != L"about:blank") args->put_Cancel(TRUE);
-                            }
+                            if (FAILED(args->get_Uri(&raw))) { args->put_Cancel(TRUE); return S_OK; }
+                            std::wstring uri = raw;
+                            CoTaskMemFree(raw);
+                            if (uri != L"about:blank" && !state->server.matches(uri)) args->put_Cancel(TRUE);
                             return S_OK;
                         }).Get(), &token);
                     state->web->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
@@ -366,14 +355,15 @@ static void createWebView(const std::shared_ptr<WindowState> &state) {
                             args->put_Handled(TRUE); return S_OK;
                         }).Get(), &token);
                     resizeWeb(state);
+                    if (!state->session) state->web->Navigate(state->server.text.c_str());
                     return S_OK;
                 }).Get());
-            if (FAILED(created)) { showError(state->hwnd, L"Cannot create WebView2."); state->session.stop(); }
+            if (FAILED(created)) { showError(state->hwnd, L"Cannot create WebView2."); state->stopSession(); }
             return S_OK;
         }).Get());
     if (FAILED(hr)) {
         showError(state->hwnd, L"WebView2 is unavailable. Install the Microsoft Edge WebView2 Evergreen Runtime.");
-        state->session.stop();
+        state->stopSession();
     }
 }
 
@@ -409,20 +399,95 @@ public:
     void OnOK() override { input.GetWindowText(value); CDialog::OnOK(); }
 };
 
+class RemoteDialog : public CDialog {
+    CComboBox choices;
+    CEdit input;
+    AgentSessionQuery query;
+    std::vector<AgentSession> sessions;
+public:
+    std::optional<ServerUrl> url;
+    bool fromAgent = false;
+
+    explicit RemoteDialog(CWnd *parent) : CDialog(IDD_REMOTE_SERVER, parent) {}
+
+    BOOL OnInitDialog() override {
+        CDialog::OnInitDialog();
+        choices.SubclassDlgItem(IDC_SERVER_CHOICE, this);
+        input.SubclassDlgItem(IDC_SERVER_URL, this);
+        choices.AddString(L"Custom URL");
+        choices.SetCurSel(0);
+        input.SendMessage(EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"http://server:9090/"));
+        input.SetFocus();
+        if (query.start()) SetTimer(1, 100, nullptr);
+        return FALSE;
+    }
+
+    afx_msg void OnTimer(UINT_PTR) {
+        if (!query.poll(sessions)) return;
+        KillTimer(1);
+        for (const auto &session : sessions) {
+            if (choices.AddString(session.label.c_str()) < 0) break;
+        }
+    }
+
+    afx_msg void OnChoiceChanged() {
+        bool custom = choices.GetCurSel() == 0;
+        input.EnableWindow(custom);
+        if (custom) input.SetFocus();
+    }
+
+    void OnOK() override {
+        int index = choices.GetCurSel();
+        fromAgent = index > 0 && index <= int(sessions.size());
+        if (fromAgent) {
+            url = sessions[index - 1].url;
+        } else {
+            CString address;
+            input.GetWindowText(address);
+            url = ServerUrl::parse(address.GetString());
+        }
+        if (!url) {
+            showError(m_hWnd, L"Enter a complete URL beginning with http:// or https://.");
+            input.SetFocus();
+            return;
+        }
+        CDialog::OnOK();
+    }
+
+    DECLARE_MESSAGE_MAP()
+};
+BEGIN_MESSAGE_MAP(RemoteDialog, CDialog)
+    ON_CBN_SELCHANGE(IDC_SERVER_CHOICE, &RemoteDialog::OnChoiceChanged)
+    ON_WM_TIMER()
+END_MESSAGE_MAP()
+
 class BrowserWindow : public CFrameWnd {
     struct Tab {
         std::shared_ptr<WindowState> state = std::make_shared<WindowState>();
-        std::wstring file;
+        std::wstring title;
     };
     std::vector<Tab> pages;
     CTabCtrl tabs;
     CMenu menu;
+    HMENU windowMenu = nullptr;
     bool fullscreen = false;
     WINDOWPLACEMENT normalPlacement{sizeof(WINDOWPLACEMENT)};
     LONG_PTR normalStyle = 0;
     std::wstring droppedFile;
     static std::vector<BrowserWindow *> frames;
     DECLARE_MESSAGE_MAP()
+
+    void updateWindowMenu() {
+        auto *popup = CMenu::FromHandle(windowMenu);
+        int count = popup->GetMenuItemCount();
+        while (count > int(pages.size())) popup->DeleteMenu(--count, MF_BYPOSITION);
+        for (int i = count; i < int(pages.size()); ++i) {
+            std::wstring number = std::to_wstring(i + 1);
+            std::wstring label = L"Select Tab " + number;
+            if (i < 9) label += L"\tCtrl+" + number;
+            popup->AppendMenu(MF_STRING, SelectTabFirst, label.c_str());
+        }
+    }
 
     void activate(int index) {
         tabs.SetCurSel(index);
@@ -433,24 +498,31 @@ class BrowserWindow : public CFrameWnd {
         }
         if (index >= 0 && index < int(pages.size())) {
             auto &page = pages[index];
-            SetWindowText((fileTitle(page.file) + L" — radare2").c_str());
+            SetWindowText((page.title + L" — radare2").c_str());
             if (page.state->controller)
                 page.state->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         }
+    }
+    void addTab(Tab page) {
+        page.state->hwnd = m_hWnd;
+        int index = int(pages.size());
+        tabs.InsertItem(index, page.title.c_str());
+        pages.push_back(std::move(page));
+        updateWindowMenu();
+        activate(index);
+        createWebView(pages[index].state);
     }
     void addFile(const std::wstring &file) {
         try {
             Settings settings;
             Tab page;
-            page.file = file;
+            page.title = fileTitle(file);
             page.state->root = settings.root;
-            page.state->hwnd = m_hWnd;
-            page.state->session.start(file, settings);
-            pages.push_back(page);
-            CString label(fileTitle(file).c_str());
-            tabs.InsertItem(int(pages.size()) - 1, label);
-            activate(int(pages.size()) - 1);
-            createWebView(page.state);
+            auto &session = page.state->session;
+            session = std::make_unique<Session>();
+            session->start(file, settings);
+            page.state->server = ServerUrl::parse(session->origin + L"/").value();
+            addTab(std::move(page));
         } catch (const std::wstring &message) { showError(m_hWnd, message); }
           catch (const std::exception &) { showError(m_hWnd, L"Cannot open the file or locate the web UI."); }
     }
@@ -460,9 +532,10 @@ class BrowserWindow : public CFrameWnd {
         state->hwnd = nullptr;
         if (state->controller) state->controller->Close();
         state->web.Reset(); state->controller.Reset();
-        state->session.stop();
+        state->stopSession();
         pages.erase(pages.begin() + index);
         tabs.DeleteItem(index);
+        updateWindowMenu();
         if (pages.empty()) DestroyWindow();
         else activate((std::min)(index, int(pages.size()) - 1));
     }
@@ -473,17 +546,18 @@ public:
         for (auto *frame : frames) if (frame->GetSafeHwnd() == root) return frame;
         return nullptr;
     }
-    bool start(const std::wstring &file) {
+    bool start() {
         if (!Create(nullptr, L"radare2", WS_OVERLAPPEDWINDOW, CRect(80, 80, 1280, 880))) return false;
         frames.push_back(this);
         HICON icon = AfxGetApp()->LoadIcon(IDI_R2WEBUI);
         SetIcon(icon, TRUE);
         SetIcon(icon, FALSE);
-        CMenu fileMenu, viewMenu, uiMenu, themeMenu, windowMenu;
-        menu.CreateMenu(); fileMenu.CreatePopupMenu(); viewMenu.CreatePopupMenu(); uiMenu.CreatePopupMenu(); themeMenu.CreatePopupMenu(); windowMenu.CreatePopupMenu();
+        CMenu fileMenu, viewMenu, uiMenu, themeMenu, windowPopup;
+        menu.CreateMenu(); fileMenu.CreatePopupMenu(); viewMenu.CreatePopupMenu(); uiMenu.CreatePopupMenu(); themeMenu.CreatePopupMenu(); windowPopup.CreatePopupMenu();
         fileMenu.AppendMenu(MF_STRING, NewWindowCommand, L"&New Window\tCtrl+N");
         fileMenu.AppendMenu(MF_STRING, OpenButton, L"&Open…\tCtrl+O");
         fileMenu.AppendMenu(MF_STRING, OpenTabCommand, L"Open in New &Tab…\tCtrl+T");
+        fileMenu.AppendMenu(MF_STRING, OpenRemoteCommand, L"Open &Remote Server…\tCtrl+Shift+O");
         fileMenu.AppendMenu(MF_STRING, CloseButton, L"&Close Tab\tCtrl+W");
         fileMenu.AppendMenu(MF_SEPARATOR);
         fileMenu.AppendMenu(MF_STRING, ExitCommand, L"E&xit\tCtrl+Q");
@@ -501,24 +575,48 @@ public:
         viewMenu.AppendMenu(MF_POPUP, UINT_PTR(themeMenu.Detach()), L"Theme");
         menu.AppendMenu(MF_POPUP, UINT_PTR(fileMenu.Detach()), L"&File");
         menu.AppendMenu(MF_POPUP, UINT_PTR(viewMenu.Detach()), L"&View");
-        for (UINT i = 0; i < 9; ++i) {
-            std::wstring label = L"Select Tab " + std::to_wstring(i + 1) + L"\tCtrl+" + std::to_wstring(i + 1);
-            windowMenu.AppendMenu(MF_STRING, SelectTabFirst + i, label.c_str());
-        }
-        menu.AppendMenu(MF_POPUP, UINT_PTR(windowMenu.Detach()), L"&Window");
+        windowMenu = windowPopup.Detach();
+        MENUINFO info{sizeof(info)};
+        info.fMask = MIM_STYLE;
+        info.dwStyle = MNS_NOTIFYBYPOS;
+        SetMenuInfo(windowMenu, &info);
+        menu.AppendMenu(MF_POPUP, UINT_PTR(windowMenu), L"&Window");
         SetMenu(&menu);
         DragAcceptFiles(TRUE);
         tabs.Create(WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_SINGLELINE, CRect(0, 0, 1200, 32), this, TabControl);
-        addFile(file);
         SetTimer(1, 150, nullptr);
-        ShowWindow(SW_SHOW);
         return true;
     }
     static HWND openFile(const std::wstring &file, HWND tabParent = nullptr) {
         if (auto *frame = fromWindow(tabParent)) { frame->addFile(file); return frame->m_hWnd; }
         auto *frame = new BrowserWindow();
-        if (!frame->start(file)) return nullptr;
+        if (!frame->start()) return nullptr;
+        frame->addFile(file);
+        frame->ShowWindow(SW_SHOW);
         return frame->m_hWnd;
+    }
+    static void openServer(ServerUrl url, HWND tabParent, bool fromAgent) {
+        if (fromAgent) {
+            for (auto *frame : frames) {
+                for (const auto &page : frame->pages) {
+                    const auto &state = page.state;
+                    if (state->session && state->server.sameServer(url)) {
+                        url.text = state->initialUrl();
+                        break;
+                    }
+                }
+            }
+        }
+        auto *frame = fromWindow(tabParent);
+        if (!frame) {
+            frame = new BrowserWindow();
+            if (!frame->start()) return;
+        }
+        Tab page;
+        page.title = url.label();
+        page.state->server = std::move(url);
+        frame->addTab(std::move(page));
+        frame->ShowWindow(SW_SHOW);
     }
     static void choose(HWND parent, const std::wstring &initialFile = {}, bool openInTab = true) {
         CFileDialog dialog(TRUE, nullptr, nullptr, OFN_FILEMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT,
@@ -547,9 +645,20 @@ public:
     afx_msg void OnNewWindow() { openFile(L"-"); }
     afx_msg void OnOpen() { choose(m_hWnd, {}, false); }
     afx_msg void OnOpenTab() { choose(m_hWnd); }
+    afx_msg void OnOpenRemote() {
+        HWND parent = m_hWnd;
+        RemoteDialog dialog(this);
+        if (dialog.DoModal() == IDOK && dialog.url)
+            openServer(std::move(*dialog.url), parent, dialog.fromAgent);
+    }
     afx_msg void OnSelectTab(UINT id) {
         int index = int(id - SelectTabFirst);
         if (index >= 0 && index < int(pages.size())) activate(index);
+    }
+    afx_msg LRESULT OnWindowMenu(WPARAM position, LPARAM popup) {
+        if (reinterpret_cast<HMENU>(popup) == windowMenu && position < pages.size())
+            activate(int(position));
+        return 0;
     }
     afx_msg void OnDropFiles(HDROP drop) {
         UINT size = DragQueryFileW(drop, 0, nullptr, 0);
@@ -599,12 +708,12 @@ public:
         if (index < 0) return;
         auto state = pages[index].state;
         LPWSTR raw = nullptr;
-        std::wstring uri = state->session.uri;
+        std::wstring uri = state->initialUrl();
         if (state->web && SUCCEEDED(state->web->get_Source(&raw))) { uri = raw; CoTaskMemFree(raw); }
         UrlDialog dialog(this, uri);
         if (dialog.DoModal() == IDOK) {
-            uri = dialog.value.GetString();
-            if (state->web && uri.find(state->session.origin + L"/") == 0) state->web->Navigate(uri.c_str());
+            auto url = ServerUrl::parse(dialog.value.GetString());
+            if (state->web && url && state->server.sameServer(*url)) state->web->Navigate(url->text.c_str());
         }
     }
     afx_msg void OnUI(UINT id) {
@@ -618,7 +727,7 @@ public:
             showError(m_hWnd, L"Build this web UI and rebuild the app, or set R2_WEBUI_ROOT to a directory containing it.");
             return;
         }
-        if (state->web) state->web->Navigate((state->session.origin + L"/" + ui + L"/").c_str());
+        if (state->web) state->web->Navigate(state->server.path(L"/" + ui + L"/").c_str());
     }
     afx_msg void OnTheme(UINT id) {
         int index = tabs.GetCurSel();
@@ -651,13 +760,14 @@ public:
     afx_msg void OnTimer(UINT_PTR) {
         for (auto &page : pages) {
             auto state = page.state;
-            auto &session = state->session;
+            if (!state->session) continue;
+            auto &session = *state->session;
             if (!session.process) continue;
             if (WaitForSingleObject(session.process, 0) == WAIT_OBJECT_0) {
                 DWORD code = 0;
                 GetExitCodeProcess(session.process, &code);
                 session.stop();
-                showError(m_hWnd, fileTitle(page.file) + L": radare2 exited (status " + std::to_wstring(code) + L").");
+                showError(m_hWnd, page.title + L": radare2 exited (status " + std::to_wstring(code) + L").");
             } else if (!state->loaded) {
                 if (GetTickCount64() > session.deadline) {
                     session.stop();
@@ -676,7 +786,7 @@ public:
             state->hwnd = nullptr;
             if (state->controller) state->controller->Close();
             state->web.Reset(); state->controller.Reset();
-            state->session.stop();
+            state->stopSession();
         }
         frames.erase(std::remove(frames.begin(), frames.end(), this), frames.end());
         if (AfxGetApp()->m_pMainWnd == this) AfxGetApp()->m_pMainWnd = nullptr;
@@ -690,7 +800,9 @@ BEGIN_MESSAGE_MAP(BrowserWindow, CFrameWnd)
     ON_COMMAND(OpenButton, &BrowserWindow::OnOpen)
     ON_COMMAND(NewWindowCommand, &BrowserWindow::OnNewWindow)
     ON_COMMAND(OpenTabCommand, &BrowserWindow::OnOpenTab)
+    ON_COMMAND(OpenRemoteCommand, &BrowserWindow::OnOpenRemote)
     ON_COMMAND_RANGE(SelectTabFirst, SelectTabFirst + 8, &BrowserWindow::OnSelectTab)
+    ON_MESSAGE(WM_MENUCOMMAND, &BrowserWindow::OnWindowMenu)
     ON_COMMAND(ReloadButton, &BrowserWindow::OnReload)
     ON_COMMAND(CloseButton, &BrowserWindow::OnCloseTab)
     ON_COMMAND(UrlCommand, &BrowserWindow::OnURL)

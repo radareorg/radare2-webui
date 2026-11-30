@@ -2,20 +2,24 @@
 
 Small native shells around the system web view. No Electron, Node runtime,
 bundled browser engine, or linked radare2 library. An installed `r2` executable
-does the analysis. Each tab gets its own process and OS-assigned loopback port.
-Closing a tab stops and reaps its process; quitting stops every session.
+does the analysis for local files. Each local file tab gets its own process and
+OS-assigned loopback port. Closing a local file tab stops and reaps its process.
+Remote tabs leave their server running when closed.
 Launching without file arguments opens an untitled session directly in the web
 UI, where Tiles already provides file selection. File arguments still open the
 requested binaries.
 
 The content area contains the web UI, with native tabs and menus. On all platforms,
 File → New Window creates an untitled r2 session, Open opens binaries in separate
-windows, and Open in New Tab adds them to the active window.
+windows, and Open in New Tab adds them to the active window. Open Remote Server
+opens a tab for a running radare2 web server. Enter a complete HTTP or HTTPS URL,
+or choose a local session if `r2agent -Lj` finds one. The Window menu lists the
+tabs in the current window.
 View contains Reload, Open URL, Web UI selection
 (Tiles, Material, Panels, Enyo), zoom controls, and default/light/dark themes.
 Theme colors apply to Tiles; other frontends retain their own styling and receive
 `color-scheme`.
-URL changes stay on the selected tab's local r2 server.
+URL changes stay on the selected tab's server origin.
 Dropping a local file into the window opens the native file picker at that
 file's location. Confirming the picker opens the selected binaries in new tabs.
 
@@ -24,6 +28,7 @@ file's location. Confirming the picker opens the selected binaries in new tabs.
 | New window with an untitled r2 session | Cmd+N | Ctrl+N |
 | Open binaries in new windows | Cmd+O | Ctrl+O |
 | Open binaries in tabs | Cmd+T | Ctrl+T |
+| Open Remote Server | Cmd+Shift+O | Ctrl+Shift+O |
 | Close selected tab | Cmd+W | Ctrl+W |
 | Select tab by position | Cmd+1 … Cmd+9 | Ctrl+1 … Ctrl+9 |
 | Reload | Cmd+R | Ctrl+R / F5 |
@@ -84,12 +89,12 @@ make -C macos check-ui    # opens WebKit; tests tabs, r2 output and theme change
 ## Linux
 
 Build with Vala, a C compiler, pkg-config and development packages for GTK4,
-WebKitGTK 6.0, and libsoup 3.0. GTK4 and WebKitGTK are shared system libraries;
+WebKitGTK 6.0, libsoup 3.0, and JSON-GLib. GTK4 and WebKitGTK are shared system libraries;
 the executable does not need Vala at runtime.
 
 ```sh
 # Debian/Ubuntu package names:
-sudo apt install valac build-essential pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev
+sudo apt install valac build-essential pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev libjson-glib-dev
 make -C linux
 linux/build/r2webui /bin/ls /bin/cat
 make -C linux check

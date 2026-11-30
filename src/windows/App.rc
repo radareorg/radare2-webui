@@ -1,3 +1,16 @@
+#include <windows.h>
 #include "resource.h"
 
 IDI_R2WEBUI ICON "../assets/icons/r2webui.ico"
+
+IDD_REMOTE_SERVER DIALOGEX 0, 0, 294, 91
+STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Open Remote Server"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Choose a local radare2 session or enter a server URL.", -1, 8, 8, 278, 10
+    COMBOBOX IDC_SERVER_CHOICE, 8, 22, 278, 150, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    EDITTEXT IDC_SERVER_URL, 8, 43, 278, 14, ES_AUTOHSCROLL
+    DEFPUSHBUTTON "Connect", IDOK, 178, 69, 52, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 234, 69, 52, 14
+END

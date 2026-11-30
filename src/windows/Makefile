@@ -21,9 +21,9 @@ build\App.res: App.rc resource.h ..\assets\icons\r2webui.ico
 	@if not exist build mkdir build
 	rc /nologo /fo $@ App.rc
 
-build\r2webui.exe: App.cpp resource.h build\App.res
+build\r2webui.exe: App.cpp Connection.cpp Connection.h resource.h build\App.res
 	@if not exist build mkdir build
-	cl /nologo /std:c++17 /utf-8 /EHsc /O1 /MD /DUNICODE /D_UNICODE /D_AFXDLL /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I"$(WEBVIEW2_SDK)\build\native\include" /Fo:build\App.obj /Fe:$@ App.cpp /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF build\App.res "$(WEBVIEW2_SDK)\build\native\$(ARCH)\WebView2LoaderStatic.lib" ws2_32.lib winhttp.lib ole32.lib shell32.lib shlwapi.lib version.lib comctl32.lib
+	cl /nologo /std:c++17 /utf-8 /EHsc /O1 /MD /DUNICODE /D_UNICODE /D_AFXDLL /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I"$(WEBVIEW2_SDK)\build\native\include" /Fo:build\ /Fe:$@ App.cpp Connection.cpp /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF build\App.res "$(WEBVIEW2_SDK)\build\native\$(ARCH)\WebView2LoaderStatic.lib" ws2_32.lib winhttp.lib ole32.lib oleaut32.lib shell32.lib shlwapi.lib urlmon.lib runtimeobject.lib version.lib comctl32.lib
 
 run: all
 	build\r2webui.exe $(FILE)

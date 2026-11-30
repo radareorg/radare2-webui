@@ -1,69 +1,99 @@
 class BrowserTab : Gtk.Box {
-    private R2Session session = new R2Session ();
+    private R2Session? session;
     private WebKit.WebView web = new WebKit.WebView ();
-    private Settings settings;
+    private Settings? settings;
+    private Uri? server;
+    public string title { get; private set; }
     private string theme = "default";
     private ulong ready_handler;
     private ulong failure_handler;
     private ulong policy_handler;
     private ulong load_handler;
 
-    public BrowserTab (App app, Gtk.Window parent, string path, Settings settings) throws Error {
+    private BrowserTab (string title) {
         Object (orientation: Gtk.Orientation.VERTICAL, spacing: 0);
-        this.settings = settings;
+        this.title = title;
         web.vexpand = true;
         append (web);
+        policy_handler = web.decide_policy.connect ((decision, type) => {
+            if (type == WebKit.PolicyDecisionType.NAVIGATION_ACTION || type == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION) {
+                var navigation = (WebKit.NavigationPolicyDecision) decision;
+                string uri = navigation.get_navigation_action ().get_request ().get_uri ();
+                if (uri != "about:blank" && !is_same_server (parse_server_url (uri))) {
+                    decision.ignore ();
+                    return true;
+                }
+            }
+            return false;
+        });
+        load_handler = web.load_changed.connect ((event) => { if (event == WebKit.LoadEvent.FINISHED) apply_theme (); });
+    }
+
+    public BrowserTab.for_file (App app, Gtk.Window parent, string path, Settings settings) throws Error {
+        this (path == "-" ? "Untitled" : Path.get_basename (path));
+        this.settings = settings;
+        session = new R2Session ();
         ready_handler = session.ready.connect ((uri) => {
             web.load_uri (uri);
         });
         failure_handler = session.failed.connect ((message) => {
             app.show_error (parent, message);
         });
-        policy_handler = web.decide_policy.connect ((decision, type) => {
-            if (type == WebKit.PolicyDecisionType.NAVIGATION_ACTION || type == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION) {
-                var navigation = (WebKit.NavigationPolicyDecision) decision;
-                string uri = navigation.get_navigation_action ().get_request ().get_uri ();
-                string origin = "http://127.0.0.1:%u/".printf (session.port);
-                if (!uri.has_prefix (origin) && uri != "about:blank") { decision.ignore (); return true; }
-            }
-            return false;
-        });
-        load_handler = web.load_changed.connect ((event) => { if (event == WebKit.LoadEvent.FINISHED) apply_theme (); });
         try { session.start (path, settings); } catch (Error e) { stop (); throw e; }
+        server = parse_server_url ("http://127.0.0.1:%u/".printf (session.port));
     }
+
+    public BrowserTab.for_server (Uri server) {
+        this (server_label (server));
+        this.server = server;
+        web.load_uri (server.to_string ());
+    }
+
+    private bool is_same_server (Uri? url) {
+        return server != null && url != null && same_server (server, url);
+    }
+
+    public string? local_web_url (Uri url) {
+        return settings != null && is_same_server (url) ? server_path (server, "/" + settings.ui + "/") : null;
+    }
+
     public void stop () {
         if (ready_handler != 0) { session.disconnect (ready_handler); ready_handler = 0; }
         if (failure_handler != 0) { session.disconnect (failure_handler); failure_handler = 0; }
         if (policy_handler != 0) { web.disconnect (policy_handler); policy_handler = 0; }
         if (load_handler != 0) { web.disconnect (load_handler); load_handler = 0; }
         web.stop_loading ();
-        session.stop ();
+        session?.stop ();
     }
     public void reload () { web.reload (); }
     public void change_zoom (double factor) { web.set_zoom_level ((web.get_zoom_level () * factor).clamp (0.25, 5.0)); }
     public void reset_zoom () { web.set_zoom_level (1.0); }
     public void change_url (Gtk.Window parent) {
+        if (server == null) return;
         var dialog = new Gtk.Dialog.with_buttons ("Open URL", parent, Gtk.DialogFlags.MODAL,
             "Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.ACCEPT);
         var entry = new Gtk.Entry ();
         entry.width_chars = 64;
-        entry.text = web.get_uri () ?? "http://127.0.0.1:%u/".printf (session.port);
+        entry.text = web.get_uri () ?? server.to_string ();
         entry.activates_default = true;
         dialog.set_default_response (Gtk.ResponseType.ACCEPT);
         dialog.get_content_area ().append (entry);
         dialog.response.connect ((response) => {
-            if (response == Gtk.ResponseType.ACCEPT && entry.text.has_prefix ("http://127.0.0.1:%u/".printf (session.port)))
-                web.load_uri (entry.text);
+            if (response == Gtk.ResponseType.ACCEPT) {
+                var url = parse_server_url (entry.text);
+                if (is_same_server (url)) web.load_uri (url.to_string ());
+            }
             dialog.destroy ();
         });
         dialog.present ();
     }
     public void change_ui (string ui, App app, Gtk.Window parent) {
-        if (settings.root != null && !FileUtils.test (Path.build_filename (settings.root, ui, "index.html"), FileTest.IS_REGULAR)) {
+        if (server == null) return;
+        if (settings != null && settings.root != null && !FileUtils.test (Path.build_filename (settings.root, ui, "index.html"), FileTest.IS_REGULAR)) {
             app.show_error (parent, "Build the %s web UI and rebuild this app, or set R2_WEBUI_ROOT to a directory containing it.".printf (ui));
             return;
         }
-        web.load_uri ("http://127.0.0.1:%u/%s/".printf (session.port, ui));
+        web.load_uri (server_path (server, "/" + ui + "/"));
     }
     public void change_theme (string name) { theme = name; apply_theme (); }
     private void apply_theme () {
@@ -79,14 +109,28 @@ class BrowserTab : Gtk.Box {
 
 class BrowserWindow : Gtk.ApplicationWindow {
     private Gtk.Notebook tabs = new Gtk.Notebook ();
+    private Menu window_menu = new Menu ();
     public bool closed { get; private set; }
 
     public BrowserWindow (App app) {
         Object (application: app, title: "radare2", default_width: 1200, default_height: 800);
         tabs.scrollable = true;
         tabs.hexpand = tabs.vexpand = true;
+        var select_action = new SimpleAction ("tab", VariantType.INT32);
+        select_action.activate.connect ((value) => {
+            int index = value.get_int32 ();
+            if (index >= 0 && index < tabs.get_n_pages ()) tabs.set_current_page (index);
+        });
+        add_action (select_action);
+        tabs.page_added.connect (update_window_menu);
+        tabs.page_removed.connect (update_window_menu);
+        var menu = new Menu ();
+        var app_menu = app.menubar;
+        for (int i = 0; i < app_menu.get_n_items (); i++)
+            menu.append_item (new MenuItem.from_model (app_menu, i));
+        menu.append_submenu ("Window", window_menu);
         var content = new Gtk.Box (Gtk.Orientation.VERTICAL, 0);
-        content.append (new Gtk.PopoverMenuBar.from_model (app.menubar));
+        content.append (new Gtk.PopoverMenuBar.from_model (menu));
         content.append (tabs);
         set_child (content);
         var drop = new Gtk.DropTarget (typeof (Gdk.FileList), Gdk.DragAction.COPY);
@@ -103,10 +147,15 @@ class BrowserWindow : Gtk.ApplicationWindow {
         ((Gtk.Widget) this).add_controller (drop);
         close_request.connect (() => { stop (); return false; });
     }
-    public void open_file (string path, Settings settings) throws Error {
-        var tab = new BrowserTab ((App) application, this, path, settings);
+    private void update_window_menu () {
+        int count = tabs.get_n_pages ();
+        while (window_menu.get_n_items () > count) window_menu.remove (window_menu.get_n_items () - 1);
+        for (int i = window_menu.get_n_items (); i < count; i++)
+            window_menu.append ("Select Tab %d".printf (i + 1), "win.tab(%d)".printf (i));
+    }
+    public void add_tab (BrowserTab tab) {
         var label = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 6);
-        label.append (new Gtk.Label (path == "-" ? "Untitled" : Path.get_basename (path)));
+        label.append (new Gtk.Label (tab.title));
         var close = new Gtk.Button.from_icon_name ("window-close-symbolic");
         close.has_frame = false;
         close.tooltip_text = "Close tab";
@@ -126,8 +175,12 @@ class BrowserWindow : Gtk.ApplicationWindow {
         if (tab != null) close_tab (tab);
     }
     public BrowserTab? current_tab () { return tabs.get_nth_page (tabs.get_current_page ()) as BrowserTab; }
-    public void select_tab (int index) {
-        if (index >= 0 && index < tabs.get_n_pages ()) tabs.set_current_page (index);
+    public string? local_web_url (Uri url) {
+        for (int i = 0; i < tabs.get_n_pages (); i++) {
+            string? local_url = ((BrowserTab) tabs.get_nth_page (i)).local_web_url (url);
+            if (local_url != null) return local_url;
+        }
+        return null;
     }
     public void toggle_fullscreen () {
         if (is_fullscreen ()) unfullscreen ();
@@ -136,6 +189,70 @@ class BrowserWindow : Gtk.ApplicationWindow {
     public void stop () {
         closed = true;
         for (int i = 0; i < tabs.get_n_pages (); i++) ((BrowserTab) tabs.get_nth_page (i)).stop ();
+    }
+}
+
+class RemoteServerDialog : Gtk.Dialog {
+    private Gtk.StringList options = new Gtk.StringList ({ "Custom URL" });
+    private Gtk.DropDown choices;
+    private Gtk.Entry entry = new Gtk.Entry ();
+    private Cancellable cancel = new Cancellable ();
+    private GenericArray<R2AgentSession> sessions = new GenericArray<R2AgentSession> ();
+
+    public signal void server_selected (Uri url, bool from_agent);
+
+    public RemoteServerDialog (App app, BrowserWindow? parent) {
+        Object (title: "Open Remote Server", application: app, transient_for: parent,
+            modal: true, destroy_with_parent: true);
+        add_button ("Cancel", Gtk.ResponseType.CANCEL);
+        add_button ("Connect", Gtk.ResponseType.ACCEPT);
+        set_default_response (Gtk.ResponseType.ACCEPT);
+        var content = get_content_area ();
+        content.spacing = 8;
+        content.set_margin_start (12);
+        content.set_margin_end (12);
+        content.set_margin_top (12);
+        content.set_margin_bottom (12);
+        content.append (new Gtk.Label ("Choose a local radare2 session or enter a server URL."));
+        choices = new Gtk.DropDown (options, null);
+        content.append (choices);
+        entry.width_chars = 50;
+        entry.placeholder_text = "http://server:9090/";
+        entry.activates_default = true;
+        content.append (entry);
+        set_focus (entry);
+        choices.notify["selected"].connect (update_choice);
+        response.connect (respond);
+    }
+
+    public async void discover () {
+        sessions = yield R2AgentSession.list (cancel);
+        if (!cancel.is_cancelled ())
+            for (uint i = 0; i < sessions.length; i++) options.append (sessions[i].label);
+    }
+
+    protected override void unmap () {
+        cancel.cancel ();
+        base.unmap ();
+    }
+
+    private void update_choice () {
+        entry.sensitive = choices.selected == 0;
+        if (entry.sensitive) entry.grab_focus ();
+    }
+
+    private void respond (int id) {
+        if (id == Gtk.ResponseType.ACCEPT) {
+            uint choice = choices.selected;
+            bool from_agent = choice > 0 && choice <= sessions.length;
+            Uri? url = from_agent ? sessions[choice - 1].url : parse_server_url (entry.text);
+            if (url == null) {
+                ((App) application).show_error (this, "Enter a complete URL beginning with http:// or https://.");
+                return;
+            }
+            server_selected (url, from_agent);
+        }
+        destroy ();
     }
 }
 
@@ -156,6 +273,10 @@ class App : Gtk.Application {
         tab_action.activate.connect (() => choose (active_window));
         add_action (tab_action);
         set_accels_for_action ("app.open-tab", { "<Primary>t" });
+        var remote_action = new SimpleAction ("open-remote", null);
+        remote_action.activate.connect (() => choose_server (active_window as BrowserWindow));
+        add_action (remote_action);
+        set_accels_for_action ("app.open-remote", { "<Primary><Shift>o" });
         var close_action = new SimpleAction ("close", null);
         close_action.activate.connect (() => {
             var window = active_window as BrowserWindow;
@@ -202,6 +323,7 @@ class App : Gtk.Application {
         file_menu.append ("New Window", "app.new");
         file_menu.append ("Open…", "app.open");
         file_menu.append ("Open in New Tab…", "app.open-tab");
+        file_menu.append ("Open Remote Server…", "app.open-remote");
         file_menu.append ("Close Tab", "app.close");
         file_menu.append ("Quit", "app.quit");
         menu.append_submenu ("File", file_menu);
@@ -221,23 +343,16 @@ class App : Gtk.Application {
         theme_menu.append ("Light", "app.theme::light"); theme_menu.append ("Dark", "app.theme::dark");
         view_menu.append_submenu ("Theme", theme_menu);
         menu.append_submenu ("View", view_menu);
-        var select_action = new SimpleAction ("tab", VariantType.INT32);
-        select_action.activate.connect ((value) => {
-            var window = active_window as BrowserWindow;
-            if (window != null) window.select_tab (value.get_int32 ());
-        });
-        add_action (select_action);
-        var window_menu = new Menu ();
-        for (int i = 0; i < 9; i++) {
-            string action = "app.tab(%d)".printf (i);
-            window_menu.append ("Select Tab %d".printf (i + 1), action);
-            set_accels_for_action (action, { "<Primary>%d".printf (i + 1) });
-        }
-        menu.append_submenu ("Window", window_menu);
+        for (int i = 0; i < 9; i++)
+            set_accels_for_action ("win.tab(%d)".printf (i), { "<Primary>%d".printf (i + 1) });
         menubar = menu;
     }
     private BrowserTab? selected () { return (active_window as BrowserWindow)?.current_tab (); }
-    protected override void activate () { open_path (null); }
+    protected override void activate () {
+        var window = new BrowserWindow (this);
+        window.present ();
+        open_path (null, window);
+    }
     protected override void shutdown () {
         foreach (var window in get_windows ()) {
             var browser = window as BrowserWindow;
@@ -263,15 +378,35 @@ class App : Gtk.Application {
         try {
             var settings = new Settings ();
             if (window == null) window = new BrowserWindow (this);
-            window.open_file (path == null ? "-" : Filename.canonicalize (path), settings);
+            string file = path == null ? "-" : Filename.canonicalize (path);
+            window.add_tab (new BrowserTab.for_file (this, window, file, settings));
             last_window = window;
             window.present ();
             return window;
         } catch (Error e) {
             if (created && window != null) window.destroy ();
-            show_error (active_window, e.message);
+            show_error (created ? active_window : window, e.message);
             return null;
         }
+    }
+    private void choose_server (BrowserWindow? parent) {
+        var dialog = new RemoteServerDialog (this, parent);
+        dialog.server_selected.connect ((url, from_agent) => {
+            var window = parent != null && !parent.closed ? parent : new BrowserWindow (this);
+            window.add_tab (new BrowserTab.for_server (from_agent ? local_session_url (url) : url));
+            last_window = window;
+            window.present ();
+        });
+        dialog.present ();
+        dialog.discover.begin ();
+    }
+    private Uri local_session_url (Uri url) {
+        foreach (var window in get_windows ()) {
+            var browser = window as BrowserWindow;
+            string? local_url = browser?.local_web_url (url);
+            if (local_url != null) return parse_server_url (local_url) ?? url;
+        }
+        return url;
     }
     public void choose (Gtk.Window? parent, File? initial_file = null, bool open_in_tab = true) {
         hold ();
