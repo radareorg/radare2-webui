@@ -51,10 +51,16 @@ $ r2 -q -e http.ui=<UI> -c=H /bin/ls
 ```
 
 For a local Panels build, run `make panel` followed by `make runp`. Panels opens
-at the current seek using the session’s existing analysis. Select **Analyze** to
-run `aa` when you need function discovery, or **Refresh** to pick up changes
+at the current seek using the session’s existing analysis. Select **Analyze binary**
+under Disassembler **Actions** to discover functions, or use **Refresh** to pick up changes
 made in the r2 session. In **Settings**, the **Interface** and **Syntax palette**
 controls adjust the layout and disassembly colors independently.
+
+Scroll in either direction in the Disassembler or Hex Dump to load neighboring
+data. In Hex Dump, use **Define struct** to enter a C declaration and **Map
+struct** to attach it to the selected bytes. Expand **Mapped structs** to inspect
+and navigate fields. The Decompiler context menu provides navigation, comment
+and rename actions, and controls for the address column and result cache.
 
 # Uninstall
 

@@ -10,7 +10,7 @@ async function renderTypes(container, signal) {
 	container.innerHTML = '<div class="panel-bar"><label>Filter types <input id="type-filter" type="search"></label>'
 		+ '<button id="type-prev" type="button">Previous</button><button id="type-next" type="button">Next</button><span id="type-count" class="muted"></span>'
 		+ '</div><div class="panel-body"><details><summary>Add type</summary><form id="type-form">'
-		+ '<textarea id="type-source" aria-label="C declaration" placeholder="typedef unsigned int counter_t;" required></textarea>'
+		+ '<textarea id="type-source" aria-label="C declaration" placeholder="struct Header { uint32_t magic; uint16_t flags; };" required></textarea>'
 		+ '<div><button type="submit">Add declaration</button></div></form></details><div id="type-list"></div></div>';
 	let page = 0;
 	const limit = 100;
@@ -37,20 +37,27 @@ async function renderTypes(container, signal) {
 		const rows = [...records].filter(([entry]) => entry === key || entry.startsWith(key + '.'));
 		detail.insertAdjacentHTML('beforeend', '<div class="detail-body">'
 			+ (rows.length ? table(['Field', 'Value'], rows.map(([entry, value]) => [esc(entry), esc(value)])) : '')
-			+ (/^[\w.$:]+$/.test(name) ? '<button type="button">Remove type</button>' : '') + '</div>');
-		const button = detail.querySelector('button');
+			+ (kind === 'struct' && structName.test(name) ? '<button type="button" data-map>Map in Hex Dump</button> ' : '')
+			+ (analysisName.test(name) ? '<button type="button" data-remove>Remove type</button>' : '') + '</div>');
+		const map = detail.querySelector('[data-map]');
+		if (map) map.onclick = () => run(async () => {
+			const address = state.address;
+			await updateTypeLink(address, name);
+			if (!signal.aborted) await seek(address, 'hex');
+		});
+		const button = detail.querySelector('[data-remove]');
 		if (button) button.onclick = () => run(async () => {
 			if (!confirm('Remove type ' + name + '?')) return;
 			await command('t- ' + name);
+			clearDecompilerCache();
 			if (!signal.aborted) renderView();
 		});
 	}, true);
 	$('type-form').onsubmit = event => {
 		event.preventDefault();
-		const declaration = $('type-source').value.trim().replace(/\r?\n/g, ' ');
+		const declaration = $('type-source').value;
 		run(async () => {
-			if (!declaration || /["\\`\x00-\x1f]/.test(declaration)) throw new Error('Enter a C declaration without double quotes or backticks.');
-			await command('"td ' + declaration + '"');
+			await defineType(declaration);
 			if (!signal.aborted) renderView();
 		});
 	};

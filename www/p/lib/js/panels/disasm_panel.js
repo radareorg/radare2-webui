@@ -1,5 +1,6 @@
 const disasmPage = 80;
 let disasmWindow = [];
+let disasmPages;
 const opcodeTypes = new Map([
 	['add', 'math'], ['sub', 'math'], ['mul', 'math'], ['div', 'math'], ['mod', 'math'],
 	['xor', 'bin'], ['and', 'bin'], ['or', 'bin'], ['not', 'bin'], ['shl', 'bin'], ['shr', 'bin'],
@@ -54,6 +55,7 @@ function instruction(op) {
 }
 
 function drawFlows(container, ops) {
+	container.querySelector('.flow-lines')?.remove();
 	const rows = new Map([...container.querySelectorAll('.instruction')].map(row => [row.dataset.location, row]));
 	const rect = container.getBoundingClientRect();
 	const y = row => row.offsetTop + row.offsetHeight / 2;
@@ -76,16 +78,13 @@ function drawFlows(container, ops) {
 
 function disasmToolbar(container) {
 	container.innerHTML = '<div class="panel-bar"><button type="button" id="disasm-mode"></button>'
-		+ '<button type="button" id="disasm-prev">Earlier</button><button type="button" id="disasm-next">Later</button>'
-		+ '<button type="button" id="disasm-actions">Actions</button><span id="disasm-view-status" class="muted"></span></div>'
+		+ '<button type="button" id="disasm-actions" aria-haspopup="true">Actions</button><span id="disasm-view-status" class="muted"></span></div>'
 		+ '<div id="disasm-content"></div>';
 	$('disasm-mode').textContent = state.disasmMode === 'graph' ? 'Linear view' : 'Graph view';
 	$('disasm-mode').onclick = switchDisasm;
-	$('disasm-prev').onclick = () => run(() => stepDisasm(-1, true));
-	$('disasm-next').onclick = () => run(() => stepDisasm(1, true));
 	$('disasm-actions').onclick = event => {
-		const rect = event.currentTarget.getBoundingClientRect();
-		openDisasmMenu({ preventDefault() {}, clientX: rect.left, clientY: rect.bottom }, state.address);
+		event.stopPropagation();
+		openDisasmMenu(menuEvent(event.currentTarget), state.address);
 	};
 	container.oncontextmenu = event => {
 		const target = event.target.closest('[data-address], .instruction');
@@ -97,65 +96,105 @@ function disasmToolbar(container) {
 async function renderDisasm(container, signal) {
 	const address = state.address;
 	if (!address) return;
+	disasmPages = null;
 	disasmToolbar(container);
 	const content = $('disasm-content');
-	let flat = true;
 	if (state.disasmMode === 'graph') {
 		const graph = list(await json('agj @ ' + address, signal))[0];
 		signal.throwIfAborted();
 		const count = graph?.blocks?.length || 0;
 		if (count && count <= 600 && window.dagre) {
 			drawGraph(content, graph);
-			$('disasm-prev').disabled = $('disasm-next').disabled = true;
 			disasmWindow = graph.blocks.flatMap(block => list(block.ops));
-			flat = false;
-		} else {
-			$('disasm-view-status').textContent = count > 600 ? 'Graph has ' + count + ' blocks. Showing linear view.'
-				: count ? 'Graph layout unavailable' : 'No function graph at this address';
+			highlightAddress(true);
+			return;
 		}
+		$('disasm-view-status').textContent = count > 600 ? 'Graph has ' + count + ' blocks. Showing linear view.'
+			: count ? 'Graph layout unavailable' : 'No function graph at this address';
 	}
-	if (flat) {
-		const [before, after] = await Promise.all([
-			BigInt(address) > 0n ? json(`pdj -${disasmPage} @ ${address}`, signal) : [],
-			json(`pdj ${disasmPage} @ ${address}`, signal)
-		]);
-		signal.throwIfAborted();
-		const byAddress = new Map();
-		for (const op of [...list(before), ...list(after)]) {
-			const key = hex(op.addr ?? op.offset);
-			if (key) byAddress.set(key, op);
+	const ranges = await memoryRanges(signal);
+	signal.throwIfAborted();
+	const seek = BigInt(address);
+	const read = async (direction, boundary) => {
+		let from = boundary;
+		let region = containingRange(ranges, from + (direction < 0 ? -1n : 0n));
+		if (!region && ranges.length) {
+			region = adjacentRange(ranges, from, direction);
+			if (!region) return;
+			from = direction < 0 ? region.end : region.start;
 		}
-		disasmWindow = [...byAddress.values()];
-		const rows = disasmWindow.map(instruction).join('');
-		const flow = enabled('asm.lines');
-		content.innerHTML = rows ? `<div class="disasm-list${flow ? ' with-flow' : ''}">${rows}</div>` : message('No instructions at this address.');
-		if (flow && rows) drawFlows(content.firstElementChild, disasmWindow);
-		$('disasm-prev').disabled = !rows || BigInt(address) === 0n;
-		$('disasm-next').disabled = !rows;
+		if (!hex(from) || (direction < 0 && from === 0n)) return;
+		const ops = list(await json('pdj ' + (direction * disasmPage) + ' @ ' + hex(from), signal));
+		const unique = new Map();
+		for (const op of ops) {
+			const key = opAddress(op);
+			if (!key) continue;
+			const offset = BigInt(key);
+			if (region && (offset < region.start || offset >= region.end)) continue;
+			if (direction < 0 ? offset >= from : offset < from) continue;
+			unique.set(key, op);
+		}
+		if (unique.size) return [...unique.values()];
+		if (region) {
+			const next = direction < 0 ? region.start : region.end;
+			if (next !== boundary) return read(direction, next);
+		}
+	};
+	const [before, after] = await Promise.all([read(-1, seek), read(1, seek)]);
+	signal.throwIfAborted();
+	if (!before && !after) {
+		disasmWindow = [];
+		content.innerHTML = message('No instructions at this address.');
+		return;
 	}
+	const flow = enabled('asm.lines');
+	const instructions = document.createElement('div');
+	instructions.className = 'disasm-list' + (flow ? ' with-flow' : '');
+	content.replaceChildren(instructions);
+	const load = (direction, page) => {
+		const edge = direction < 0 ? page[0] : page.at(-1);
+		return read(direction, BigInt(opAddress(edge)) + (direction > 0 ? BigInt(Math.max(1, edge.size || 1)) : 0n));
+	};
+	const draw = ops => {
+		const page = document.createElement('div');
+		page.className = 'disasm-page';
+		page.innerHTML = ops.map(instruction).join('');
+		return page;
+	};
+	const pages = scrollingPages(container, instructions, signal, load, draw, pageData => {
+		disasmWindow = pageData.flat();
+		if (flow) drawFlows(instructions, disasmWindow);
+		highlightAddress();
+	});
+	disasmPages = pages;
+	if (before) pages.insert(before, 1);
+	if (after) pages.insert(after, 1);
 	highlightAddress(true);
+	pages.start();
 }
 
 function switchDisasm() {
-	state.disasmMode = state.disasmMode === 'graph' ? 'linear' : 'graph';
+	state.disasmMode = state.disasmMode === 'linear' ? 'graph' : 'linear';
 	renderView();
 }
 
-async function stepDisasm(direction, page = false) {
+async function stepDisasm(direction) {
 	if (!disasmWindow.length || center.getAttribute('aria-busy') === 'true') return;
-	const here = disasmWindow.findIndex(op => hex(op.addr ?? op.offset) === state.address);
-	const target = page ? (direction < 0 ? 0 : disasmWindow.length - 1) : here + direction;
-	const op = disasmWindow[target];
-	const address = hex(op?.addr ?? op?.offset);
-	if (address && address !== state.address) {
-		const keep = !page && target > 1 && target < disasmWindow.length - 2;
-		await seek(address, 'disasm', undefined, keep);
-		if (keep) highlightAddress(true);
-	} else if (direction > 0 && center.querySelector('.disasm-list')) {
-		const last = disasmWindow.at(-1);
-		const next = hex(BigInt(last.addr ?? last.offset) + BigInt(last.size || 1));
-		if (next) await seek(next, 'disasm');
+	let origin = state.address;
+	let index = disasmWindow.findIndex(op => opAddress(op) === origin);
+	if (index < 0) {
+		const top = center.getBoundingClientRect().top + 40;
+		const row = [...center.querySelectorAll('.instruction')].find(item => item.getBoundingClientRect().bottom >= top);
+		origin = row?.dataset.location || opAddress(disasmWindow[0]);
+		index = disasmWindow.findIndex(op => opAddress(op) === origin);
 	}
+	if (!disasmWindow[index + direction] && await disasmPages?.extend(direction)) {
+		index = disasmWindow.findIndex(op => opAddress(op) === origin);
+	}
+	const address = opAddress(disasmWindow[index + direction]);
+	if (!address) return;
+	await seek(address, 'disasm', undefined, true);
+	if (state.view === 'disasm' && state.address === address) highlightAddress(true);
 }
 
 function disasmKeys(event) {
@@ -177,18 +216,14 @@ function disasmKeys(event) {
 async function editDisasm(action, address) {
 	if (!address) return;
 	let request;
-	if (action === 'comment') {
-		const op = disasmWindow.find(row => hex(row.addr ?? row.offset) === address);
-		const text = prompt('Comment at ' + address, op?.comment ? decodeText(op.comment) : '');
+	if (action === 'comment') return editComment(address, disasmWindow.find(row => opAddress(row) === address));
+	if (action === 'rename') {
+		const fn = await functionAt(address);
+		if (opAddress(fn) === address) return renameFunction(fn);
+		const text = prompt('Flag name');
 		if (text == null) return;
-		request = text ? 'CCu base64:' + encodeText(text) : 'CC-';
-	} else if (action === 'rename') {
-		const functionInfo = list(await json('afij @ ' + address))[0];
-		const atStart = hex(functionInfo?.addr ?? functionInfo?.offset) === address;
-		const text = prompt(atStart ? 'Function name' : 'Flag name', atStart ? functionInfo.name : '');
-		if (text == null) return;
-		if (!/^[\w.$:]+$/.test(text)) throw new Error('Use letters, digits, underscores, dots, dollar signs or colons in names.');
-		request = atStart ? 'afn ' + text : 'f ' + text;
+		if (!analysisName.test(text)) throw new Error('Enter a valid flag name.');
+		request = 'f ' + text;
 	} else if (action === 'define') {
 		request = 'af';
 	} else {
@@ -209,7 +244,8 @@ function openDisasmMenu(event, address) {
 		['Edit comment', () => editDisasm('comment', address)],
 		['Define function', () => editDisasm('define', address)],
 		['Remove function', () => editDisasm('undefine', address)],
-		['Function details', () => showFunction(address)]
+		['Function details', () => showFunction(address)],
+		['Analyze binary', analyzeSession]
 	]);
 }
 
@@ -241,14 +277,12 @@ async function showXrefs(address) {
 
 async function showFunction(address) {
 	const signal = controller.signal;
-	const [info, groups] = await Promise.all([json('afij @ ' + address, signal), json('afvj @ ' + address, signal)]);
+	const [fn, variables] = await Promise.all([functionAt(address, signal), functionVariables(address, signal)]);
 	signal.throwIfAborted();
-	const fn = list(info)[0];
 	if (!fn) {
 		showDisasmDetails('Function at ' + address, '<p class="muted">No function at this address.</p>');
 		return;
 	}
-	const variables = Array.isArray(groups) ? groups : Object.values(groups || {}).flatMap(list);
 	const rows = variables.map((variable, i) => {
 		const { name, kind, type, ref } = variable;
 		const location = ref && typeof ref === 'object' ? String(ref.base ?? '') + (ref.offset < 0 ? '' : '+') + ref.offset : ref;
@@ -261,13 +295,8 @@ async function showFunction(address) {
 	pane.querySelectorAll('[data-var]').forEach(button => {
 		button.onclick = () => run(async () => {
 			const old = variables[Number(button.dataset.var)].name;
-			const name = prompt('Rename ' + old, old);
-			if (name == null || name === old) return;
-			if (!/^[\w.$:]+$/.test(name)) throw new Error('Enter a valid variable name.');
-			await command('afvn ' + name + ' ' + old + ' @ ' + address);
-			if (!signal.aborted) {
-				await renderDisasm(center, signal);
-				await showFunction(address);
+			if (await renameVariable(address, old) && !signal.aborted) {
+				renderView();
 			}
 		});
 	});

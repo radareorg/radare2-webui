@@ -7,10 +7,12 @@ const common = readFileSync(new URL('../lib/js/panels/common.js', import.meta.ur
 const comments = readFileSync(new URL('../lib/js/panels/comments_panel.js', import.meta.url), 'utf8');
 const settings = readFileSync(new URL('../lib/js/panels/settings_panel.js', import.meta.url), 'utf8');
 const decompiler = readFileSync(new URL('../lib/js/panels/decompiler_panel.js', import.meta.url), 'utf8');
+const structs = readFileSync(new URL('../lib/js/panels/structs.js', import.meta.url), 'utf8');
+const scrolling = readFileSync(new URL('../lib/js/panels/scroll.js', import.meta.url), 'utf8');
 
 function evaluate(code, values = {}, sources = [common]) {
 	const context = vm.createContext({ URL, TextEncoder, TextDecoder, btoa, atob,
-		location: { href: 'http://localhost:9090/p/' }, ...values });
+		localStorage: { getItem: () => null }, location: { href: 'http://localhost:9090/p/' }, ...values });
 	for (const source of sources) vm.runInContext(source, context);
 	return vm.runInContext(code, context);
 }
@@ -48,7 +50,55 @@ test('decompiler annotations use byte offsets and escape returned code', () => {
 	const code = 'café <x>';
 	const data = { code, annotations: [{ start: 6, end: 9, type: 'offset', offset: '18446744073709551600' }] };
 	const html = evaluate('decompilerText(data)', { data }, [common, decompiler]);
-	assert.match(html, /^café <span [^>]+data-address="0xfffffffffffffff0"[^>]+>&lt;x&gt;<\/span>$/);
+	assert.match(html, /data-line-address="0xfffffffffffffff0"/);
+	assert.match(html, /café <span [^>]+data-address="0xfffffffffffffff0"[^>]+>&lt;x&gt;<\/span>/);
+});
+
+test('struct overlays preserve backend offsets, nested ranges and byte order', () => {
+	const outer = { name: 'Header', fields: [
+		{ name: 'kind', type: 'uint8_t', offset: 0, size: 1 },
+		{ name: 'payload', type: 'struct Inner', offset: 4, size: 4 }
+	] };
+	const inner = { name: 'Inner', fields: [{ name: 'id', type: 'uint16_t', offset: 2, size: 2 }] };
+	const result = evaluate(`(() => {
+		const layout = structLayout(outer, new Map([['Inner', inner]]), '0xffffffffffffe000');
+		const field = overlayFields(layout).at(-1);
+		return { name: field.path, start: hex(field.start), end: hex(layout.end),
+			little: formatField(field, () => [1, 2], false), big: formatField(field, () => [1, 2], true) };
+	})()`, { outer, inner }, [common, structs]);
+	assert.equal(result.name, 'payload.id');
+	assert.equal(result.start, '0xffffffffffffe006');
+	assert.equal(result.end, '0xffffffffffffe008');
+	assert.equal(result.little, '513 (0x0201)');
+	assert.equal(result.big, '258 (0x0102)');
+});
+
+test('scrolling preserves the viewport anchor while adding and evicting pages', async () => {
+	const result = await evaluate(`(async () => {
+		const children = [];
+		const scroller = { scrollTop: 140, addEventListener() {} };
+		const content = { prepend: node => children.unshift(node), append: node => children.push(node) };
+		const draw = data => {
+			const node = {
+				data: data.number,
+				getBoundingClientRect: () => ({ top: children.indexOf(node) * 100 - scroller.scrollTop }),
+				remove: () => children.splice(children.indexOf(node), 1)
+			};
+			return node;
+		};
+		const pages = scrollingPages(scroller, content, signal,
+			async (direction, adjacent) => ({ number: adjacent.number + direction }), draw);
+		for (let i = 1; i <= 6; i++) pages.insert({ number: i }, 1);
+		const before = children[0].getBoundingClientRect().top;
+		await pages.extend(-1);
+		const prepended = children[1].getBoundingClientRect().top;
+		const anchor = children.at(-1);
+		const bottom = anchor.getBoundingClientRect().top;
+		await pages.extend(1);
+		return [before, prepended, bottom, anchor.getBoundingClientRect().top,
+			children.length, children[0].data, children.at(-1).data];
+	})()`, { signal: new AbortController().signal }, [common, scrolling]);
+	assert.deepEqual(Array.from(result), [-140, -140, 260, 260, 6, 1, 6]);
 });
 
 test('comments decode escaped UTF-8 while preserving literal backslashes', () => {

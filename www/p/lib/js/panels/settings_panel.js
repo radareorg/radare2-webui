@@ -95,6 +95,7 @@ async function changeSetting(input) {
 	input.disabled = true;
 	try {
 		await command('e ' + name + '=' + value);
+		clearDecompilerCache();
 		const actual = (await command('e ' + name)).trim();
 		entry.value = input.type === 'checkbox' ? actual === 'true' : actual;
 		center.querySelectorAll('[data-config]').forEach(control => {

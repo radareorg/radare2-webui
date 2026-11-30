@@ -41,7 +41,7 @@ function renderView() {
 	controller = new AbortController();
 	const { signal } = controller;
 	center.oncontextmenu = null;
-	$('context-menu').hidden = true;
+	closeMenu();
 	center.scrollTo(0, 0);
 	center.innerHTML = message('Loading…');
 	center.setAttribute('aria-busy', 'true');
@@ -145,7 +145,14 @@ function sidebarRows(detail, entries, filter, page) {
 		const view = detail.id === 'sections' && !entry.description?.includes('x') ? 'hex' : 'disasm';
 		return addressButton(entry.address, entry.name, view, title);
 	}).join('') || '<p class="muted">' + (query ? 'No matching entries'
-		: detail.id === 'functions' ? 'No functions yet. Select Analyze.' : 'No entries') + '</p>';
+		: detail.id === 'functions' ? 'No functions yet.' : 'No entries') + '</p>';
+	if (!query && !entries.length && detail.id === 'functions') {
+		const button = document.createElement('button');
+		button.type = 'button';
+		button.textContent = 'Analyze';
+		button.onclick = () => run(analyzeSession);
+		detail.querySelector('.sidebar-rows').append(button);
+	}
 	const pager = detail.querySelector('.sidebar-pager');
 	pager.hidden = matches.length <= sidebarPage;
 	pager.querySelector('span').textContent = `${start + 1}–${Math.min(start + sidebarPage, matches.length)} / ${matches.length}`;
@@ -192,9 +199,10 @@ async function loadSidebar(config) {
 }
 
 async function refreshSession({ reset = false } = {}) {
+	clearDecompilerCache();
 	const revision = ++sessionRevision;
 	const [info, offset, palette, options, theme] = await Promise.all([
-		json('ij'), command('?v $$'), json('ecj'), command('e asm.;e io.;e cmd.'), command('eco.')
+		json('ij'), command('?v $$'), json('ecj'), command('e asm.;e io.;e cmd.;e cfg.'), command('eco.')
 	]);
 	if (revision !== sessionRevision) return;
 	state.info = info || {};
@@ -235,6 +243,7 @@ async function refreshSession({ reset = false } = {}) {
 }
 
 function refreshAfterEdit() {
+	clearDecompilerCache();
 	for (const config of sidebars) {
 		state.sidebar.delete(config[0]);
 		if ($(config[0]).open) void loadSidebar(config);
@@ -315,19 +324,8 @@ function bindWorkspace() {
 	$('back').onclick = () => run(() => historyMove(-1));
 	$('forward').onclick = () => run(() => historyMove(1));
 	$('refresh').onclick = () => run(refreshSession);
-	$('analyze').onclick = () => run(async () => {
-		$('analyze').disabled = true;
-		setStatus('Analyzing…');
-		try {
-			await command('aa');
-			await refreshSession();
-			setStatus('Analysis complete');
-		} finally {
-			$('analyze').disabled = false;
-		}
-	});
 	document.addEventListener('click', event => {
-		if (!$('context-menu').contains(event.target)) $('context-menu').hidden = true;
+		if (!$('context-menu').contains(event.target)) closeMenu();
 		const target = event.target.closest('[data-address], [data-history], [data-collapse], [data-show]');
 		if (!target) return;
 		const { address, view, history, collapse, show } = target.dataset;
@@ -342,7 +340,7 @@ function bindWorkspace() {
 	});
 	document.addEventListener('keydown', event => {
 		if (event.key === 'Escape' && !$('context-menu').hidden) {
-			$('context-menu').hidden = true;
+			closeMenu(true);
 			return;
 		}
 		if (event.altKey && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
@@ -396,6 +394,7 @@ function bindConsole() {
 		run(async () => {
 			const output = $('cmd_output');
 			const result = await command(text);
+			clearDecompilerCache();
 			output.append(document.createTextNode('> ' + text + '\n' + result + (result.endsWith('\n') ? '' : '\n')));
 			output.scrollTop = output.scrollHeight;
 			const address = hex((await command('?v $$')).trim());

@@ -22,7 +22,6 @@
 			<button type="submit">Go</button>
 		</form>
 		<div class="toolbar-actions">
-			<button id="analyze" type="button" title="Run radare2 analysis (aa)">Analyze</button>
 			<button id="refresh" type="button">Refresh</button>
 			<button id="console-toggle" type="button" aria-controls="console_panel" aria-expanded="false">Console</button>
 		</div>
@@ -67,6 +66,6 @@
 		<form id="console-form"><label for="command">r2</label><input id="command" placeholder="Enter an r2 command" spellcheck="false" autocomplete="off"></form>
 	</section>
 	<footer><span id="status" role="status"></span><span id="session-status"></span></footer>
-	<div id="context-menu" hidden></div>
+	<div id="context-menu" role="menu" aria-label="View actions" hidden></div>
 </body>
 </html>

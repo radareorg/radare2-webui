@@ -129,7 +129,7 @@ aside details[open] > summary { background: var(--raised); }
 #pane-toggles { display: flex; align-items: center; }
 #pane-toggles button { display: none; margin-inline-start: 4px; }
 .hide-navigation [data-show="navigation"], .hide-inspector [data-show="inspector"] { display: inline-block !important; }
-#center_panel { min-width: 0; min-height: 0; overflow: auto; }
+#center_panel { min-width: 0; min-height: 0; overflow: auto; overflow-anchor: none; }
 #history { display: flex; align-items: center; gap: 4px; padding: 3px 8px; min-height: 31px; overflow-x: auto; border-top: 1px solid var(--border); background: var(--pane); }
 #history:empty { display: none; }
 #history button { padding: 2px 6px; }
@@ -206,3 +206,26 @@ footer { display: flex; justify-content: space-between; gap: 8px; min-height: 24
 	#seek-form { order: 2; width: 100%; }
 	#address { flex: 1; }
 }
+
+.dec-line { display: inline-flex; min-width: 100%; }
+.dec-address { display: none; min-width: 19ch; text-align: right; padding-right: 1.5ch; color: var(--syntax-addr, var(--accent)); user-select: none; }
+.show-addresses .dec-address { display: inline-block; }
+.dec-code { white-space: pre; }
+#decompiler-config { border-bottom: 1px solid var(--border); }
+dialog { width: min(440px, 94vw); border: 1px solid var(--border); border-radius: 7px; color: var(--text); background: var(--pane); }
+dialog::backdrop { background: #0007; }
+dialog form > label { display: grid; gap: 5px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 12px; }
+
+.hex-gap { margin-top: 6px; border-top: 1px dashed var(--border); padding-top: 6px; }
+.hex-grid .mapped-byte, .hex-field { --field-color: hsl(var(--field-hue) 65% 58%); }
+.hex-grid .mapped-byte { background: color-mix(in srgb, var(--field-color) 28%, var(--bg)); }
+.hex-grid .mapped-byte.selected { box-shadow: inset 0 0 0 1px var(--field-color); }
+.hex-controls { position: sticky; top: 0; left: 0; z-index: 1; background: var(--pane); }
+.hex-controls .panel-bar { position: static; }
+.hex-types { min-width: 100%; max-height: min(270px, 32vh); overflow: auto; border-bottom: 1px solid var(--border); }
+.hex-types summary { padding: 4px; }
+.hex-types ul { margin-block: 4px; padding-inline-start: 22px; }
+.hex-types li { margin-block: 4px; }
+.hex-field { border-inline-start: 4px solid var(--field-color); }
+.hex-field-value { color: var(--text); font-family: var(--mono); white-space: pre-wrap; }

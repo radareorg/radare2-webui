@@ -101,22 +101,87 @@ function run(task) {
 	Promise.resolve().then(task).catch(report);
 }
 
+let menuOrigin;
+
+function closeMenu(restoreFocus = false) {
+	const menu = $('context-menu');
+	if (menu.hidden) return;
+	menu.hidden = true;
+	if (menuOrigin?.isConnected && restoreFocus) menuOrigin.focus({ preventScroll: true });
+	menuOrigin = null;
+}
+
 function showMenu(event, entries) {
 	event.preventDefault();
+	closeMenu();
 	const menu = $('context-menu');
+	menuOrigin = event.target?.closest('button, [tabindex]') || document.activeElement;
 	menu.replaceChildren();
 	for (const [label, action] of entries) {
 		const button = document.createElement('button');
 		button.type = 'button';
+		button.setAttribute('role', 'menuitem');
+		button.tabIndex = -1;
 		button.textContent = label;
 		button.onclick = () => {
-			menu.hidden = true;
+			closeMenu(true);
 			run(action);
 		};
 		menu.append(button);
 	}
+	menu.onkeydown = event => {
+		const items = [...menu.children];
+		const index = items.indexOf(document.activeElement);
+		const next = { ArrowUp: index - 1, ArrowDown: index + 1, Home: 0, End: items.length - 1 }[event.key];
+		if (next != null) {
+			event.preventDefault();
+			items[(next + items.length) % items.length]?.focus();
+		} else if (event.key === 'Escape' || event.key === 'Tab') {
+			if (event.key === 'Escape') event.preventDefault();
+			closeMenu(true);
+		}
+		event.stopPropagation();
+	};
 	menu.hidden = false;
 	menu.style.left = Math.max(4, Math.min(event.clientX, innerWidth - menu.offsetWidth - 4)) + 'px';
 	menu.style.top = Math.max(4, Math.min(event.clientY, innerHeight - menu.offsetHeight - 4)) + 'px';
 	menu.firstElementChild?.focus();
+}
+
+function menuEvent(button) {
+	const rect = button.getBoundingClientRect();
+	return { preventDefault() {}, clientX: rect.left, clientY: rect.bottom, target: button };
+}
+
+async function copyText(text) {
+	if (navigator.clipboard) return navigator.clipboard.writeText(text);
+	const field = document.createElement('textarea');
+	field.value = text;
+	field.readOnly = true;
+	field.style.position = 'fixed';
+	field.style.opacity = '0';
+	document.body.append(field);
+	field.select();
+	const copied = document.execCommand('copy');
+	field.remove();
+	if (!copied) throw new Error('Clipboard unavailable.');
+}
+
+function chooseOption(title, label, options, submitLabel) {
+	const dialog = document.createElement('dialog');
+	dialog.innerHTML = '<form method="dialog"><h3></h3><label><span></span><select required></select></label>'
+		+ '<div class="dialog-actions"><button value="cancel" formnovalidate>Cancel</button><button value="confirm"></button></div></form>';
+	dialog.querySelector('h3').textContent = title;
+	dialog.querySelector('label span').textContent = label;
+	dialog.querySelector('[value=confirm]').textContent = submitLabel;
+	const select = dialog.querySelector('select');
+	for (const [value, text] of options) select.add(new Option(text, value));
+	document.body.append(dialog);
+	return new Promise(resolve => {
+		dialog.addEventListener('close', () => {
+			resolve(dialog.returnValue === 'confirm' ? select.value : undefined);
+			dialog.remove();
+		}, { once: true });
+		dialog.showModal();
+	});
 }

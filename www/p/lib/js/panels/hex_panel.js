@@ -1,176 +1,327 @@
-const hexPageSize = 512;
+const hexChunk = 512n;
+const lineBytes = 16n;
 
 async function renderHex(container, signal) {
 	const address = BigInt(state.address);
-	const virtual = enabled('io.va');
-	const [files, maps] = await Promise.all([
-		json('oj', signal), virtual ? json('omj', signal) : []
+	const [files, ranges, definitions, links] = await Promise.all([
+		json('oj', signal), memoryRanges(signal), structDefinitions(signal), typeLinks(signal)
 	]);
 	signal.throwIfAborted();
-	const active = list(files).find(file => file.raised) || list(files).find(file => file.fd === state.info.core?.fd);
-	const ranges = list(maps).filter(map => hex(map.from) && hex(map.to))
-		.map(map => [BigInt(map.from), BigInt(map.to), map.fd]);
-	const size = BigInt(active?.size ?? state.info.core?.size ?? 0);
-	if (!ranges.length && size > 0n && hex(size - 1n)) ranges.push([0n, size - 1n]);
-	const region = ranges.find(([start, end]) => address >= start && address <= end);
-	ranges.sort((a, b) => compareAddress(a[0], b[0]));
-	const aligned = address - address % 16n;
-	const base = region && aligned < region[0] ? region[0] : aligned;
-	const limit = region ? region[1] - base + 1n : BigInt(ranges.length ? 0 : hexPageSize);
-	const count = Math.min(Number(limit), hexPageSize);
-	const data = count ? list(await json(`p8j ${count} @ ${hex(base)}`, signal)).slice(0, count) : [];
+	const descriptors = list(files);
+	const active = descriptors.find(file => file.raised) || descriptors.find(file => file.fd === state.info.core?.fd);
+	const currentRange = containingRange(ranges, address);
+	const initialRange = currentRange || adjacentRange(ranges, address, 1) || adjacentRange(ranges, address, -1);
+	const initial = initialRange && !currentRange ? initialRange.start : address;
+	const regionFor = at => containingRange(ranges, at);
+	const canWrite = at => {
+		const source = descriptors.find(file => file.fd === regionFor(at)?.fd);
+		return (source?.writable ?? active?.writable ?? state.info.core?.iorw) === true || enabled('io.cache');
+	};
+	const loadPage = async (direction, boundary) => {
+		let from = boundary;
+		let range = regionFor(from + (direction < 0 ? -1n : 0n));
+		if (!range && ranges.length) {
+			range = adjacentRange(ranges, from, direction);
+			if (!range) return;
+			from = direction < 0 ? range.end : range.start;
+		}
+		const base = direction < 0 ? [range?.start ?? 0n, from - hexChunk].reduce((a, b) => a > b ? a : b) : from;
+		const limit = direction < 0 ? from : range?.end ?? from + hexChunk;
+		const count = Math.min(Number(limit - base), Number(hexChunk));
+		if (!hex(base) || count <= 0) return;
+		const bytes = list(await json('p8j ' + count + ' @ ' + hex(base), signal)).slice(0, count);
+		if (bytes.length) return { base, end: base + BigInt(bytes.length), bytes };
+	};
+	const aligned = initial - initial % lineBytes;
+	const start = initialRange && aligned < initialRange.start ? initialRange.start : aligned;
+	const [before, after] = await Promise.all([loadPage(-1, start), loadPage(1, start)]);
 	signal.throwIfAborted();
-	const mappedFile = list(files).find(file => file.fd === region?.[2]);
-	const writable = (mappedFile?.writable ?? active?.writable ?? state.info.core?.iorw) === true || enabled('io.cache');
-	const rows = [];
-	for (let offset = 0; offset < data.length; offset += 16) {
-		const chunk = data.slice(offset, offset + 16);
-		const byteButton = (value, index, ascii) => {
-			const byte = value.toString(16).padStart(2, '0');
-			const text = ascii ? value >= 32 && value < 127 ? String.fromCharCode(value) : '·' : byte;
-			const title = hex(base + BigInt(offset + index)) + ' · ' + byte;
-			return `<button type="button" class="${value === 0 || value === 255 ? 'dim' : ''}" data-byte="${offset + index}" title="${title}" tabindex="-1">${esc(text)}</button>`;
-		};
-		rows.push('<div class="hex-row"><span>' + hex(base + BigInt(offset)).padStart(10, '\u00a0') + '</span>'
-			+ '<span class="hex-bytes">' + chunk.map((value, i) => byteButton(value, i, false)).join('') + '</span>'
-			+ '<span class="hex-ascii">' + chunk.map((value, i) => byteButton(value, i, true)).join('') + '</span></div>');
-	}
-	container.innerHTML = '<div class="panel-bar">'
-		+ '<button type="button" id="hex-prev">Previous page</button><button type="button" id="hex-next">Next page</button>'
-		+ '<button type="button" id="hex-copy">Copy bytes</button><button type="button" id="hex-edit">Edit bytes</button>'
-		+ '<span id="hex-selection" class="muted" aria-live="polite"></span></div>'
-		+ (rows.length ? '<div class="hex-grid">' + rows.join('') + '</div>'
-			: message(ranges.length && !region ? 'Address is outside the mapped ranges.' : 'No bytes at this address.'));
-	const initial = Number(address - base);
-	let anchor = Math.min(initial, data.length - 1);
-	let head = anchor;
+	let anchor = initial;
+	let head = initial;
 	let dragging = false;
-	const grid = container.querySelector('.hex-grid');
-	const byteCells = Array.from(grid?.querySelectorAll('.hex-bytes button') || []);
-	const asciiCells = Array.from(grid?.querySelectorAll('.hex-ascii button') || []);
+	let loaded = [];
 	let focused;
-	const range = () => [Math.min(anchor, head), Math.max(anchor, head)];
-	const update = () => {
+	const layouts = links.map(link => ({
+		...link, layout: definitions.has(link.name) ? structLayout(definitions.get(link.name), definitions, link.address) : null
+	}));
+	const overlays = layouts.flatMap(item => item.layout ? overlayFields(item.layout) : []);
+	const maps = new Map(layouts.map(item => [item.address, item]));
+	const fields = new Map();
+	const bigEndian = enabled('cfg.bigendian');
+	container.innerHTML = '<div class="hex-controls"><div class="panel-bar">'
+		+ '<button type="button" id="hex-copy">Copy bytes</button><button type="button" id="hex-edit">Edit bytes</button>'
+		+ '<button type="button" id="hex-map">Map struct</button><button type="button" id="hex-define">Define struct</button>'
+		+ '<span id="hex-selection" class="muted" aria-live="polite"></span></div><div id="hex-types"></div></div>'
+		+ (!currentRange && ranges.length ? message('Address is outside the mapped ranges. Showing ' + hex(initial) + '.') : '')
+		+ '<div class="hex-grid"></div>';
+	const grid = container.querySelector('.hex-grid');
+	const range = () => anchor < head ? [anchor, head] : [head, anchor];
+	const pairs = new Map();
+
+	function update() {
 		const [start, end] = range();
-		for (let i = 0; i < byteCells.length; i++) {
-			const selected = i >= start && i <= end;
-			byteCells[i].classList.toggle('selected', selected);
-			asciiCells[i].classList.toggle('selected', selected);
+		for (const pair of pairs.values()) {
+			const selected = pair.address >= start && pair.address <= end;
+			pair.hex.classList.toggle('selected', selected);
+			pair.ascii.classList.toggle('selected', selected);
 		}
 		if (focused) focused.tabIndex = -1;
-		focused = byteCells[head];
+		focused = pairs.get(hex(head))?.hex;
 		if (focused) focused.tabIndex = 0;
-		$('hex-selection').textContent = data.length ? `${hex(base + BigInt(start))} · ${end - start + 1} byte${end === start ? '' : 's'}` : '';
-	};
-	const selected = () => {
-		const [start, end] = range();
-		return data.slice(start, end + 1).map(value => value.toString(16).padStart(2, '0')).join(' ');
-	};
-	const copy = async () => {
-		const text = selected();
-		if (navigator.clipboard) await navigator.clipboard.writeText(text);
-		else {
-			const field = document.createElement('textarea');
-			field.value = text;
-			field.readOnly = true;
-			field.style.position = 'fixed';
-			field.style.opacity = '0';
-			document.body.append(field);
-			field.select();
-			const copied = document.execCommand('copy');
-			field.remove();
-			if (!copied) throw new Error('Clipboard unavailable. Use “Show in console” to select and copy the bytes.');
+		const count = end - start + 1n;
+		const location = loaded.length ? hex(start) + ' · ' + count + (count === 1n ? ' byte' : ' bytes') : '';
+		const field = pairs.get(hex(start))?.hex.dataset.field;
+		$('hex-selection').textContent = [location, field].filter(Boolean).join(' · ');
+		$('hex-copy').disabled = !loaded.length;
+		$('hex-edit').disabled = !loaded.length || !canWrite(start);
+		$('hex-edit').title = canWrite(start) ? 'Write at the selection' : 'Open the file writable or enable io.cache to edit bytes';
+		$('hex-map').disabled = !loaded.length;
+	}
+
+	function cachedBytes(start, end) {
+		const output = [];
+		while (start < end) {
+			const page = loaded.find(page => page.base <= start && start < page.end);
+			if (!page) return null;
+			const next = end < page.end ? end : page.end;
+			output.push(...page.bytes.slice(Number(start - page.base), Number(next - page.base)));
+			start = next;
 		}
+		return output;
+	}
+
+	async function selectionBytes() {
+		const [start, end] = range();
+		const count = end - start + 1n;
+		if (count > 65536n) throw new Error('Select at most 64 KiB at a time.');
+		const region = regionFor(start);
+		if (ranges.length && (!region || end >= region.end)) throw new Error('The selection crosses a mapped range boundary.');
+		return cachedBytes(start, end + 1n) || list(await json('p8j ' + count + ' @ ' + hex(start), signal));
+	}
+	const byteText = values => values.map(value => value.toString(16).padStart(2, '0')).join(' ');
+	const copy = async () => {
+		await copyText(byteText(await selectionBytes()));
 		setStatus('Copied selected bytes');
 	};
 	const edit = async () => {
-		const target = hex(base + BigInt(range()[0]));
-		const input = prompt('Hex bytes at ' + target, selected());
+		const [first] = range();
+		if (!canWrite(first)) return;
+		const target = hex(first);
+		const selection = byteText(await selectionBytes());
+		const input = prompt('Hex bytes at ' + target, selection);
 		if (input == null) return;
 		const value = input.replace(/\s+/g, '').toLowerCase();
-		if (!/^(?:[\da-f]{2})+$/.test(value) || value.length / 2 > data.length - range()[0]) {
-			throw new Error('Enter complete hex byte pairs within this page.');
-		}
+		const limit = regionFor(first)?.end;
+		if (!/^(?:[\da-f]{2})+$/.test(value) || value.length / 2 > 65536
+			|| (limit && first + BigInt(value.length / 2) > limit)) throw new Error('Enter complete hex byte pairs within the mapped range.');
 		await command('wx ' + value + ' @ ' + target);
 		const actual = (await command(`p8 ${value.length / 2} @ ${target}`)).trim().toLowerCase();
 		if (actual !== value) throw new Error('radare2 did not write the requested bytes.');
-		renderView();
+		if (!signal.aborted) {
+			for (const page of loaded) {
+				for (let i = 0; i < page.bytes.length; i++) {
+					const offset = page.base + BigInt(i) - first;
+					if (offset >= 0n && offset < BigInt(value.length / 2)) {
+						const byte = parseInt(value.slice(Number(offset) * 2, Number(offset) * 2 + 2), 16);
+						page.bytes[i] = byte;
+						const pair = pairs.get(hex(page.base + BigInt(i)));
+						pair.hex.textContent = byte.toString(16).padStart(2, '0');
+						pair.ascii.textContent = ascii(byte);
+						for (const cell of [pair.hex, pair.ascii]) {
+							cell.classList.toggle('dim', byte === 0 || byte === 255);
+							cell.title = (cell.dataset.field ? cell.dataset.field + ' · ' : '') + cell.dataset.byte + ' · ' + pair.hex.textContent;
+						}
+					}
+				}
+			}
+			updateFieldValues();
+		}
+		clearDecompilerCache();
 		setStatus('Bytes written at ' + target);
 	};
-	const span = BigInt(hexPageSize);
-	const previousRegion = ranges.filter(([, end]) => end < address).at(-1);
-	const followingRegion = ranges.find(([start]) => start > (region?.[1] ?? address));
-	let previous = base >= span ? base - span : 0n;
-	let following = base + span;
-	if (region && base > region[0] && previous < region[0]) previous = region[0];
-	else if (ranges.length && (!region || base === region[0])) {
-		previous = previousRegion ? (previousRegion[1] - span + 1n > previousRegion[0]
-			? previousRegion[1] - span + 1n : previousRegion[0]) : null;
-	}
-	if (ranges.length && (!region || following > region[1])) following = followingRegion?.[0];
-	for (const [id, destination] of [['hex-prev', hex(previous)], ['hex-next', hex(following)]]) {
-		$(id).disabled = !destination || destination === hex(base) || destination === state.address;
-		$(id).onclick = () => run(() => seek(destination, 'hex'));
-	}
-	$('hex-copy').disabled = !data.length;
-	$('hex-copy').onclick = () => run(copy);
-	$('hex-edit').disabled = !data.length || !writable;
-	$('hex-edit').title = writable ? 'Write at the selection' : 'Open the file writable or enable io.cache to edit bytes';
-	$('hex-edit').onclick = () => run(edit);
-	if (grid) {
-		grid.onpointerdown = event => {
-			const byte = event.target.closest('[data-byte]');
-			if (!byte || event.button !== 0) return;
-			dragging = true;
-			head = Number(byte.dataset.byte);
-			if (!event.shiftKey || anchor < 0) anchor = head;
-			update();
-		};
-		grid.onpointermove = event => {
-			if (!dragging || !(event.buttons & 1) || !event.target.matches('[data-byte]')) return;
-			head = Number(event.target.dataset.byte);
-			update();
-		};
-		grid.onpointerup = grid.onpointercancel = () => { dragging = false; };
-		grid.onclick = event => {
-			if (event.detail === 0 && event.target.matches('[data-byte]')) {
-				head = Number(event.target.dataset.byte);
-				if (!event.shiftKey) anchor = head;
-				update();
+
+	function drawTypes() {
+		if (!layouts.length) return;
+		const panel = document.createElement('details');
+		panel.className = 'hex-types panel-body';
+		panel.open = layouts.some(item => item.layout && item.layout.start <= address && address < item.layout.end);
+		const drawFields = nodes => '<ul>' + nodes.map(field => {
+			const key = String(fields.size);
+			fields.set(key, field);
+			const branch = field.children.length ? '<details open><summary>' + fieldLabel(field, key) + '</summary>' + drawFields(field.children) + '</details>'
+				: fieldLabel(field, key) + ` <span class="hex-field-value" data-field-value="${key}"></span>`;
+			return '<li>' + branch + '</li>';
+		}).join('') + '</ul>';
+		const roots = layouts.map(({ address, name, layout }) => {
+			const active = layout && layout.start <= initial && initial < layout.end;
+			return '<details ' + (active ? 'open' : '') + '><summary>'
+				+ '<span class="mono">' + esc(name) + ' · ' + address + '</span>'
+				+ ' <button type="button" data-jump="' + address + '">Show</button> <button type="button" data-unmap="' + address + '">Unmap</button></summary>'
+				+ (layout ? drawFields(layout.children) : message('Struct definition unavailable.')) + '</details>';
+		}).join('');
+		panel.innerHTML = '<summary>Mapped structs (' + layouts.length + ')</summary>' + roots;
+		$('hex-types').append(panel);
+		panel.onclick = event => {
+			const target = event.target.closest('button');
+			if (!target) return;
+			event.preventDefault();
+			const { fieldId, unmap, jump } = target.dataset;
+			if (unmap) run(async () => { await updateTypeLink(unmap); if (!signal.aborted) renderView(); });
+			else if (jump) run(() => seek(jump, 'hex'));
+			else if (fieldId != null) {
+				const field = fields.get(fieldId);
+				const cell = pairs.get(hex(field.start))?.hex;
+				if (cell) {
+					anchor = field.start;
+					head = field.end - 1n;
+					update();
+					cell.scrollIntoView({ block: 'center', inline: 'nearest' });
+				} else run(() => seek(hex(field.start), 'hex'));
 			}
 		};
-		grid.ondblclick = event => {
-			if (writable && event.target.matches('[data-byte]')) run(edit);
-		};
-		grid.onkeydown = event => {
-			const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -16, ArrowDown: 16 }[event.key];
-			if (step == null || !event.target.matches('[data-byte]')) return;
-			event.preventDefault();
-			head = Math.min(data.length - 1, Math.max(0, head + step));
+	}
+
+	function updateFieldValues() {
+		for (const value of container.querySelectorAll('[data-field-value]')) {
+			value.textContent = formatField(fields.get(value.dataset.fieldValue), cachedBytes, bigEndian);
+		}
+	}
+
+	const ascii = value => value >= 32 && value < 127 ? String.fromCharCode(value) : '·';
+	function draw(page) {
+		const node = document.createElement('div');
+		node.className = 'hex-page';
+		const rows = [];
+		const visibleFields = overlays.filter(field => field.start < page.end && page.base < field.end);
+		const addressWidth = hex(page.end - 1n).length;
+		for (let offset = 0; offset < page.bytes.length; offset += Number(lineBytes)) {
+			const chunk = page.bytes.slice(offset, offset + Number(lineBytes));
+			const bytePairs = chunk.map((value, i) => {
+				const at = page.base + BigInt(offset + i);
+				const byte = value.toString(16).padStart(2, '0');
+				const field = visibleFields.reduce((match, item) =>
+					item.start <= at && at < item.end && (!match || item.end - item.start <= match.end - match.start) ? item : match, null);
+				const title = [field?.path, hex(at), byte].filter(Boolean).join(' · ');
+				const attr = field ? ` class="mapped-byte" style="--field-hue:${field.hue}" data-field="${esc(field.path)}"`
+					: value === 0 || value === 255 ? ' class="dim"' : '';
+				const markup = text => `<button type="button" data-byte="${hex(at)}" title="${esc(title)}" tabindex="-1"${attr}>${esc(text)}</button>`;
+				return [markup(byte), markup(ascii(value))];
+			});
+			rows.push('<div class="hex-row"><span>' + hex(page.base + BigInt(offset)).padStart(Math.max(10, addressWidth), '\u00a0') + '</span>'
+				+ '<span class="hex-bytes">' + bytePairs.map(pair => pair[0]).join('') + '</span>'
+				+ '<span class="hex-ascii">' + bytePairs.map(pair => pair[1]).join('') + '</span></div>');
+		}
+		node.innerHTML = rows.join('');
+		return node;
+	}
+
+	const scroll = scrollingPages(container, grid, signal, (direction, page) =>
+		loadPage(direction, direction < 0 ? page.base : page.end), draw, pageData => {
+		loaded = pageData;
+		pairs.clear();
+		const raw = [...grid.querySelectorAll('.hex-bytes button')];
+		const text = grid.querySelectorAll('.hex-ascii button');
+		raw.forEach((cell, i) => pairs.set(cell.dataset.byte, { address: BigInt(cell.dataset.byte), hex: cell, ascii: text[i] }));
+		for (const page of grid.children) page.classList.remove('hex-gap');
+		for (let i = 1; i < loaded.length; i++) {
+			if (loaded[i - 1].end < loaded[i].base) grid.children[i].classList.add('hex-gap');
+		}
+		update();
+		updateFieldValues();
+	});
+
+	const map = async () => {
+		const [start] = range();
+		if (!definitions.size) throw new Error('Define a struct before mapping it.');
+		const target = hex(start);
+		const options = [...definitions.keys()].sort().map(name => [name, name]);
+		const name = await chooseOption('Map struct at ' + target, 'Struct', options, 'Map');
+		if (!name || signal.aborted) return;
+		await updateTypeLink(target, name);
+		if (!signal.aborted) await seek(target, 'hex');
+	};
+	$('hex-copy').onclick = () => run(copy);
+	$('hex-edit').onclick = () => run(edit);
+	$('hex-map').onclick = () => run(map);
+	$('hex-define').onclick = () => run(async () => {
+		const source = await defineTypeDialog();
+		if (source == null || signal.aborted) return;
+		await defineType(source);
+		if (!signal.aborted) renderView();
+	});
+	grid.onpointerdown = event => {
+		const byte = event.target.closest('[data-byte]');
+		if (!byte || event.button !== 0) return;
+		dragging = true;
+		head = BigInt(byte.dataset.byte);
+		if (!event.shiftKey) anchor = head;
+		update();
+	};
+	grid.onpointermove = event => {
+		if (!dragging || !(event.buttons & 1) || !event.target.matches('[data-byte]')) return;
+		head = BigInt(event.target.dataset.byte);
+		update();
+	};
+	grid.onpointerup = grid.onpointercancel = () => { dragging = false; };
+	grid.onclick = event => {
+		if (event.detail === 0 && event.target.matches('[data-byte]')) {
+			head = BigInt(event.target.dataset.byte);
 			if (!event.shiftKey) anchor = head;
 			update();
-			byteCells[head]?.focus();
-		};
-		grid.oncontextmenu = event => {
-			if (event.shiftKey || !event.target.matches('[data-byte]')) return;
-			const index = Number(event.target.dataset.byte);
-			const [start, end] = range();
-			if (index < start || index > end) {
-				anchor = head = index;
-				update();
-			}
-			const items = [
-				['Copy bytes', copy],
-				['Show in console', () => {
-					$('cmd_output').append(document.createTextNode(selected() + '\n'));
-					setConsole(true);
-					$('cmd_output').scrollTop = $('cmd_output').scrollHeight;
-				}],
-				['Disassemble selection', () => seek(hex(base + BigInt(range()[0])), 'disasm')]
-			];
-			if (writable) items.push(['Edit bytes', edit]);
-			showMenu(event, items);
-		};
-		update();
-	}
+		}
+	};
+	grid.ondblclick = event => {
+		if (event.target.matches('[data-byte]') && canWrite(head)) run(edit);
+	};
+	grid.onkeydown = event => {
+		const step = { ArrowLeft: -1n, ArrowRight: 1n, ArrowUp: -16n, ArrowDown: 16n }[event.key];
+		if (step == null || !event.target.matches('[data-byte]')) return;
+		event.preventDefault();
+		const target = head + step;
+		run(async () => {
+			if (!pairs.has(hex(target))) await scroll.extend(step < 0n ? -1 : 1);
+			const cell = pairs.get(hex(target))?.hex;
+			if (!cell || signal.aborted) return;
+			head = target;
+			if (!event.shiftKey) anchor = head;
+			update();
+			cell.focus();
+		});
+	};
+	grid.oncontextmenu = event => {
+		if (event.shiftKey || !event.target.matches('[data-byte]')) return;
+		const at = BigInt(event.target.dataset.byte);
+		const [start, end] = range();
+		if (at < start || at > end) {
+			anchor = head = at;
+			update();
+		}
+		const selected = hex(range()[0]);
+		const items = [
+			['Copy bytes', copy],
+			['Show in console', async () => {
+				$('cmd_output').append(document.createTextNode(byteText(await selectionBytes()) + '\n'));
+				setConsole(true);
+				$('cmd_output').scrollTop = $('cmd_output').scrollHeight;
+			}],
+			['Disassemble selection', () => seek(selected, 'disasm')],
+			['Map struct…', map]
+		];
+		if (canWrite(range()[0])) items.push(['Edit bytes', edit]);
+		if (maps.has(selected)) items.push(['Unmap struct', async () => { await updateTypeLink(selected); if (!signal.aborted) renderView(); }]);
+		showMenu(event, items);
+	};
+	drawTypes();
+	if (before) scroll.insert(before, 1);
+	if (after) scroll.insert(after, 1);
+	if (loaded.length) {
+		pairs.get(hex(initial))?.hex.scrollIntoView({ block: 'center', inline: 'nearest' });
+		scroll.start();
+	} else grid.innerHTML = message('No bytes at this address.');
+	update();
+}
+
+function fieldLabel(field, key) {
+	return `<button type="button" data-field-id="${key}" class="hex-field" style="--field-hue:${field.hue}">${esc(field.name)}</button>`
+		+ ' <span class="mono muted">' + esc(field.type) + ' · ' + hex(field.start) + ' · ' + (field.end - field.start) + ' B</span>';
 }
