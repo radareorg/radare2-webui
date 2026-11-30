@@ -174,8 +174,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, WKNavigationDel
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var windows: [BrowserWindow] = []
+    private let windowMenu = NSMenu(title: "Window")
+    private weak var observedTabGroup: NSWindowTabGroup?
+    private var tabGroupObservation: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
@@ -217,15 +220,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let themeItem = NSMenuItem(title: "Theme", action: nil, keyEquivalent: ""); themeItem.submenu = themeMenu; viewMenu.addItem(themeItem)
         let viewItem = NSMenuItem(); viewItem.submenu = viewMenu; menu.addItem(viewItem)
-        let windowMenu = NSMenu(title: "Window")
-        for number in 1...9 {
-            let item = windowMenu.addItem(withTitle: "Select Tab \(number)", action: #selector(selectTab(_:)), keyEquivalent: String(number))
-            item.keyEquivalentModifierMask = [.command]
-            item.tag = number - 1
-            item.target = self
-        }
+        windowMenu.delegate = self
         let windowItem = NSMenuItem(); windowItem.submenu = windowMenu; menu.addItem(windowItem)
         NSApp.mainMenu = menu
+        NotificationCenter.default.addObserver(self, selector: #selector(keyWindowDidChange(_:)),
+                                               name: NSWindow.didBecomeKeyNotification, object: nil)
         NSWindow.allowsAutomaticWindowTabbing = false
         NSApp.activate(ignoringOtherApps: true)
         let files = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-psn_") }
@@ -283,9 +282,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let window = selected?.window, window.attachedSheet == nil else { return }
         window.toggleFullScreen(nil)
     }
+    func menuNeedsUpdate(_ menu: NSMenu) { updateWindowMenu() }
+
+    @objc private func keyWindowDidChange(_ notification: Notification) { updateWindowMenu() }
+
+    private func updateWindowMenu() {
+        let window = selected?.window
+        let group = window?.tabGroup
+        if group !== observedTabGroup {
+            observedTabGroup = group
+            tabGroupObservation = group?.observe(\.windows) { [weak self] _, _ in
+                self?.updateWindowMenu()
+            }
+        }
+        let tabCount = group?.windows.count ?? (window == nil ? 0 : 1)
+        guard windowMenu.numberOfItems != tabCount else { return }
+        windowMenu.removeAllItems()
+        for index in 0..<tabCount {
+            let number = index + 1
+            let shortcut = number <= 9 ? String(number) : ""
+            let item = windowMenu.addItem(withTitle: "Select Tab \(number)", action: #selector(selectTab(_:)), keyEquivalent: shortcut)
+            item.keyEquivalentModifierMask = [.command]
+            item.tag = index
+            item.target = self
+        }
+    }
     @objc func selectTab(_ sender: NSMenuItem) {
         guard let window = selected?.window, window.attachedSheet == nil else { return }
-        let tabs = window.tabbedWindows ?? [window]
+        let tabs = window.tabGroup?.windows ?? [window]
         guard tabs.indices.contains(sender.tag) else { return }
         window.tabGroup?.selectedWindow = tabs[sender.tag]
         tabs[sender.tag].makeKeyAndOrderFront(nil)
@@ -299,7 +323,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let file = path.map { URL(fileURLWithPath: $0).standardizedFileURL.path } ?? "-"
             let previous = selected?.window
             let controller = try BrowserWindow(file: file, settings: Settings())
-            controller.onClose = { [weak self, weak controller] in self?.windows.removeAll { $0 === controller } }
+            controller.onClose = { [weak self, weak controller] in
+                guard let self = self else { return }
+                self.windows.removeAll { $0 === controller }
+                self.updateWindowMenu()
+            }
             windows.append(controller)
             if let parent = parent, windows.contains(where: { $0.window === parent }) {
                 parent.addTabbedWindow(controller.window!, ordered: .above)
@@ -307,6 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 controller.window?.setFrameTopLeftPoint(NSPoint(x: previous.frame.minX + 24, y: previous.frame.maxY - 24))
             }
             controller.showWindow(nil)
+            updateWindowMenu()
         } catch {
             let alert = NSAlert(error: error); alert.runModal()
         }
