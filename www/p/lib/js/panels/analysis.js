@@ -16,15 +16,19 @@ async function checkedEdit(request, verify, error) {
 	refreshAfterEdit();
 }
 
-async function editComment(address, op) {
-	if (!op) op = list(await json('pdj 1 @ ' + address))[0];
-	const text = prompt('Comment at ' + address, op?.comment ? decodeText(op.comment) : '');
-	if (text == null) return;
+async function commentAt(address) {
+	return (await command('CC. @ ' + address)).replace(/\r?\n$/, '');
+}
+
+function saveComment(address, text) {
 	const request = text ? 'CCa ' + address + ' base64:' + encodeText(text) : 'CC- @ ' + address;
-	await checkedEdit(request, async () => {
-		const row = list(await json('pdj 1 @ ' + address))[0];
-		return (row?.comment ? decodeText(row.comment) : '') === text;
-	}, 'radare2 did not save the comment.');
+	return checkedEdit(request, async () => await commentAt(address) === text, 'radare2 did not save the comment.');
+}
+
+async function editComment(address, op) {
+	const previous = op?.comment ? decodeText(op.comment) : await commentAt(address);
+	const text = prompt('Comment at ' + address, previous);
+	if (text != null && text !== previous) await saveComment(address, text);
 }
 
 async function renameFunction(fn) {
@@ -35,6 +39,19 @@ async function renameFunction(fn) {
 	if (!analysisName.test(name)) throw new Error('Enter a valid function name.');
 	await checkedEdit('afn ' + name + ' @ ' + address, async () =>
 		(await functionAt(address))?.name === name, 'radare2 did not rename the function.');
+	setStatus('Renamed function to ' + name);
+}
+
+async function renameFlag(old, address) {
+	if (!analysisName.test(old)) return;
+	const name = prompt('Flag name', old);
+	if (name == null || name === old) return;
+	if (!analysisName.test(name)) throw new Error('Enter a valid flag name.');
+	await checkedEdit('fr ' + old + ' ' + name, async () => {
+		const flags = list(await json('fj'));
+		return flags.some(flag => flag.name === name && opAddress(flag) === address);
+	}, 'radare2 did not rename the flag.');
+	setStatus('Renamed flag to ' + name);
 }
 
 async function renameVariable(address, old) {

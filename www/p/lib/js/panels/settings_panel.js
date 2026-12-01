@@ -23,7 +23,9 @@ async function loadConfig(signal) {
 
 function setChromeTheme(theme) {
 	const preference = ['dark', 'light', 'system'].includes(theme) ? theme : 'dark';
-	root.dataset.theme = preference === 'system' ? (themeMedia.matches ? 'dark' : 'light') : preference;
+	const appearance = preference === 'system' ? (themeMedia.matches ? 'dark' : 'light') : preference;
+	if (root.dataset.theme !== appearance) clearDecompilerCache();
+	root.dataset.theme = appearance;
 	localStorage.setItem('r2.panels.theme', preference);
 	applyPalette();
 }
@@ -38,7 +40,7 @@ function rgbHex(rgb) {
 	return '#' + rgb.slice(0, 3).map(n => n.toString(16).padStart(2, '0')).join('');
 }
 
-function applyPalette() {
+function syntaxColorAdjuster() {
 	const luminance = rgb => rgb.reduce((sum, byte, i) => {
 		const c = byte / 255;
 		return sum + (c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4) * [.2126, .7152, .0722][i];
@@ -47,13 +49,7 @@ function applyPalette() {
 	const styles = getComputedStyle(root);
 	const backgrounds = ['--bg', '--raised', '--selection'].map(key => luminance(fromHex(styles.getPropertyValue(key))));
 	const foreground = fromHex(styles.getPropertyValue('--text'));
-	const colors = { ...defaultSyntax };
-	for (const [name, rgb] of Object.entries(state.palette)) {
-		const color = rgbHex(rgb);
-		if (color && /^[\w.]+$/.test(name) && !name.startsWith('gui.') && !name.startsWith('widget.')) colors[name] = color;
-	}
-	if (!state.palette.addr && rgbHex(state.palette.offset)) colors.addr = rgbHex(state.palette.offset);
-	for (const [name, value] of Object.entries(colors)) {
+	return value => {
 		const raw = fromHex(value);
 		let adjusted = raw;
 		for (let mix = 0; mix < 1; mix += .05) {
@@ -61,7 +57,20 @@ function applyPalette() {
 			if (backgrounds.every(bg => (Math.max(l, bg) + .05) / (Math.min(l, bg) + .05) >= 4.5)) break;
 			adjusted = raw.map((c, i) => Math.round(c + (foreground[i] - c) * Math.min(1, mix + .05)));
 		}
-		root.style.setProperty('--syntax-' + name.replace(/\./g, '-'), rgbHex(adjusted));
+		return rgbHex(adjusted);
+	};
+}
+
+function applyPalette() {
+	const adjust = syntaxColorAdjuster();
+	const colors = { ...defaultSyntax };
+	for (const [name, rgb] of Object.entries(state.palette)) {
+		const color = rgbHex(rgb);
+		if (color && /^[\w.]+$/.test(name) && !name.startsWith('gui.') && !name.startsWith('widget.')) colors[name] = color;
+	}
+	if (!state.palette.addr && rgbHex(state.palette.offset)) colors.addr = rgbHex(state.palette.offset);
+	for (const [name, value] of Object.entries(colors)) {
+		root.style.setProperty('--syntax-' + name.replace(/\./g, '-'), adjust(value));
 	}
 }
 
@@ -138,6 +147,7 @@ async function renderSettings(container, signal) {
 		await command(request);
 		state.palette = await json('ecj') || {};
 		state.syntaxTheme = theme;
+		clearDecompilerCache();
 		applyPalette();
 		if (!signal.aborted) {
 			$('syntax-theme').value = theme;
@@ -168,5 +178,10 @@ async function renderSettings(container, signal) {
 	container.firstElementChild.onchange = event => {
 		if (event.target.dataset.config) run(() => changeSetting(event.target));
 	};
+	bindRowMenu(container.firstElementChild, 'tbody tr', (row, event) => {
+		if (event.target.closest('input, select, textarea')) return [];
+		const name = row.querySelector('[data-config]')?.dataset.config;
+		return name ? [copyAction('Copy setting name', name)] : [];
+	});
 	display();
 }

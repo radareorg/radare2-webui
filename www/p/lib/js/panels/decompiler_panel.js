@@ -13,39 +13,82 @@ function clearDecompilerCache() {
 	decompilerCache.clear();
 }
 
-function decompilerText(data) {
+function decompilerText(data, styles) {
 	if (typeof data?.code !== 'string' || !data.code.trim()) return '';
-	const bytes = new TextEncoder().encode(data.code);
+	const bytes = codeEncoder.encode(data.code);
 	const decoder = new TextDecoder();
 	const read = (start, end) => decoder.decode(bytes.subarray(start, end));
-	const offsets = list(data.annotations).filter(item => item.type === 'offset')
+	const offsets = list(data.annotations).filter(item => item?.type === 'offset')
 		.sort((a, b) => a.start - b.start);
+	styles ??= codeMetaStyles(data, bytes.length);
 	const lines = [{ address: '', markup: '' }];
-	const append = (text, address) => {
-		const fragments = text.split('\n');
-		for (const [i, fragment] of fragments.entries()) {
-			if (i) lines.push({ address: '', markup: '' });
-			if (!fragment) continue;
-			const line = lines.at(-1);
-			if (address && fragment.trim()) line.address ||= address;
-			line.markup += address && fragment.trim()
-				? `<span class="dec_stmt" role="button" tabindex="0" data-location="${address}" data-address="${address}" data-view="decompiler" title="${address}">${esc(fragment)}</span>`
-				: esc(fragment);
+	let styleIndex = 0;
+
+	function decorate(start, end) {
+		let markup = '';
+		while (styleIndex < styles.length) {
+			const style = styles[styleIndex];
+			if (style.end <= start) { styleIndex++; continue; }
+			if (style.start >= end || start >= end) break;
+			const left = Math.max(start, style.start);
+			const right = Math.min(end, style.end);
+			markup += esc(read(start, left)) + '<span class="dec-syntax" style="color:' + style.color + '">'
+				+ esc(read(left, right)) + '</span>';
+			start = right;
 		}
-	};
+		return markup + esc(read(start, end));
+	}
+
+	function append(start, end, address) {
+		while (start < end) {
+			const newline = bytes.subarray(start, end).indexOf(10);
+			const lineEnd = newline < 0 ? end : start + newline;
+			const line = lines.at(-1);
+			const clickable = address && read(start, lineEnd).trim();
+			if (clickable) line.address ||= address;
+			const markup = decorate(start, lineEnd);
+			line.markup += clickable
+				? `<span class="dec_stmt" role="button" tabindex="0" data-location="${address}" data-address="${address}" data-view="decompiler" title="${address}">${markup}</span>`
+				: markup;
+			if (newline < 0) break;
+			lines.push({ address: '', markup: '' });
+			start = lineEnd + 1;
+		}
+	}
+
 	let pos = 0;
 	for (const item of offsets) {
 		const address = hex(item.offset);
 		if (!address || !Number.isInteger(item.start) || !Number.isInteger(item.end)
 			|| item.start < pos || item.end <= item.start || item.end > bytes.length) continue;
-		append(read(pos, item.start));
-		append(read(item.start, item.end), address);
+		append(pos, item.start);
+		append(item.start, item.end, address);
 		pos = item.end;
 	}
-	append(read(pos));
+	append(pos, bytes.length);
 	return lines.map(line => `<span class="dec-line"${line.address ? ' data-line-address="' + line.address + '"' : ''}>`
 		+ '<span class="dec-address" aria-hidden="true">' + line.address + '</span>'
 		+ '<span class="dec-code">' + line.markup + '</span></span>').join('\n');
+}
+
+async function decompileMarkup(entry, backend, signal) {
+	const name = backend === 'pdc' ? '' : backend;
+	const suffix = ' @ ' + entry + ' @e:cmd.pdc=' + name;
+	let data;
+	if (annotatedDecompilers.has(backend)) {
+		const raw = (await command('pdcj' + suffix, signal)).trim();
+		try { data = parseR2JSON(raw); } catch {}
+		if (typeof data?.code === 'string' && data.code.trim()) {
+			const styles = codeMetaStyles(data, codeEncoder.encode(data.code).length);
+			if (styles.length) return decompilerText(data, styles);
+		} else data = undefined;
+	}
+	const output = await command('pdc' + suffix + ',scr.color=3,scr.html=false', signal, { keepColors: true });
+	const native = colorizedCode(output, state.palette, syntaxColorAdjuster());
+	if (!data) return decompilerText({ code: native.code.trimEnd() }, native.styles);
+	// The JSON and colorized text can differ in trailing blank lines.
+	const sameCode = data.code.trimEnd() === native.code.trimEnd();
+	return decompilerText(data, sameCode ? native.styles : []);
 }
 
 function decompilerToken(event, source) {
@@ -124,12 +167,7 @@ async function renderDecompiler(container, signal) {
 		if (!markup) {
 			const generation = decompilerGeneration;
 			result.textContent = 'Decompiling…';
-			const suffix = ' @ ' + entry + ' @e:cmd.pdc=' + (name === 'pdc' ? '' : name);
-			if (annotatedDecompilers.has(name)) {
-				const raw = (await command('pdcj' + suffix, signal)).trim();
-				try { markup = decompilerText(parseR2JSON(raw)); } catch {}
-			}
-			if (!markup) markup = decompilerText({ code: (await command('pdc' + suffix, signal)).trimEnd() });
+			markup = await decompileMarkup(entry, name, signal);
 			signal.throwIfAborted();
 			if (revision !== next) return;
 			if (markup && decompilerPreferences.cache && generation === decompilerGeneration) {
@@ -161,14 +199,14 @@ async function renderDecompiler(container, signal) {
 		$('decompiler-settings').setAttribute('aria-expanded', visible);
 		if (visible) run(displayOptions);
 	};
-	const openMenu = event => {
+	const decompilerActions = event => {
 		const target = event.target;
 		const location = target.closest('.dec_stmt')?.dataset.location || target.closest('.dec-line')?.dataset.lineAddress || state.address;
 		const token = decompilerToken(event, result);
 		const selection = window.getSelection();
 		const selectedText = result.contains(selection?.anchorNode) ? String(selection) : '';
 		const items = [
-			['Show in disassembler', () => seek(location, 'disasm')],
+			...addressActions(location),
 			['Edit comment', () => editComment(location)],
 			...(fn ? [
 				['Rename function', () => renameFunction(fn)],
@@ -180,7 +218,7 @@ async function renderDecompiler(container, signal) {
 			['Re-decompile', () => load(true)]
 		];
 		if (selectedText) items.unshift(['Copy selection', () => copyText(selectedText)]);
-		showMenu(event, items);
+		return items;
 	};
 	backend.onchange = event => {
 		decompilerPreferences.backend = event.target.value;
@@ -190,7 +228,8 @@ async function renderDecompiler(container, signal) {
 	};
 	$('decompiler-actions').onclick = event => {
 		event.stopPropagation();
-		openMenu(menuEvent(event.currentTarget));
+		const context = menuEvent(event.currentTarget);
+		showMenu(context, decompilerActions(context));
 	};
 	$('decompiler-settings').onclick = () => showSettings(settings.hidden);
 	addresses.onchange = () => setAddresses(addresses.checked);
@@ -198,7 +237,7 @@ async function renderDecompiler(container, signal) {
 	settings.onchange = event => {
 		if (event.target.dataset.config) run(async () => { await changeSetting(event.target); if (!signal.aborted) await load(); });
 	};
-	result.oncontextmenu = event => { if (!event.shiftKey && event.target.closest('.decompiler')) openMenu(event); };
+	bindRowMenu(result, '.decompiler', (_, event) => decompilerActions(event));
 	result.onkeydown = event => {
 		if (event.target.matches('.dec_stmt') && (event.key === 'Enter' || event.key === ' ')) {
 			event.preventDefault();

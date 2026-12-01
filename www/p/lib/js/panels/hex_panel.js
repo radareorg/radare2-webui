@@ -161,6 +161,16 @@ async function renderHex(container, signal) {
 		}).join('');
 		panel.innerHTML = '<summary>Mapped structs (' + layouts.length + ')</summary>' + roots;
 		$('hex-types').append(panel);
+		bindRowMenu(panel, '[data-field-id]', row => {
+			const field = fields.get(row.dataset.fieldId);
+			const value = formatField(field, cachedBytes, bigEndian);
+			return [
+				['Select field bytes', () => row.click()],
+				copyAction('Copy field name', field.path),
+				copyAction('Copy address', hex(field.start)),
+				...(value !== '—' ? [copyAction('Copy field value', value)] : [])
+			];
+		});
 		panel.onclick = event => {
 			const target = event.target.closest('button');
 			if (!target) return;
@@ -288,9 +298,8 @@ async function renderHex(container, signal) {
 			cell.focus();
 		});
 	};
-	grid.oncontextmenu = event => {
-		if (event.shiftKey || !event.target.matches('[data-byte]')) return;
-		const at = BigInt(event.target.dataset.byte);
+	bindRowMenu(grid, '[data-byte]', cell => {
+		const at = BigInt(cell.dataset.byte);
 		const [start, end] = range();
 		if (at < start || at > end) {
 			anchor = head = at;
@@ -299,6 +308,7 @@ async function renderHex(container, signal) {
 		const selected = hex(range()[0]);
 		const items = [
 			['Copy bytes', copy],
+			copyAction('Copy address', selected),
 			['Show in console', async () => {
 				$('cmd_output').append(document.createTextNode(byteText(await selectionBytes()) + '\n'));
 				setConsole(true);
@@ -309,8 +319,8 @@ async function renderHex(container, signal) {
 		];
 		if (canWrite(range()[0])) items.push(['Edit bytes', edit]);
 		if (maps.has(selected)) items.push(['Unmap struct', async () => { await updateTypeLink(selected); if (!signal.aborted) renderView(); }]);
-		showMenu(event, items);
-	};
+		return items;
+	});
 	drawTypes();
 	if (before) scroll.insert(before, 1);
 	if (after) scroll.insert(after, 1);

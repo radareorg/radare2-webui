@@ -76,7 +76,7 @@ function drawFlows(container, ops) {
 	container.insertAdjacentHTML('beforeend', '<svg aria-hidden="true" class="flow-lines">' + edges.join('') + '</svg>');
 }
 
-function disasmToolbar(container) {
+function disasmToolbar(container, signal) {
 	container.innerHTML = '<div class="panel-bar"><button type="button" id="disasm-mode"></button>'
 		+ '<button type="button" id="disasm-actions" aria-haspopup="true">Actions</button><span id="disasm-view-status" class="muted"></span></div>'
 		+ '<div id="disasm-content"></div>';
@@ -84,20 +84,16 @@ function disasmToolbar(container) {
 	$('disasm-mode').onclick = switchDisasm;
 	$('disasm-actions').onclick = event => {
 		event.stopPropagation();
-		openDisasmMenu(menuEvent(event.currentTarget), state.address);
+		showMenu(menuEvent(event.currentTarget), disasmActions(state.address));
 	};
-	container.oncontextmenu = event => {
-		const target = event.target.closest('[data-address], .instruction');
-		const address = target?.dataset.address || target?.dataset.location;
-		if (address && !event.shiftKey) openDisasmMenu(event, address);
-	};
+	bindRowMenu(container, '[data-address], .instruction', row => disasmActions(row.dataset.address || row.dataset.location), signal);
 }
 
 async function renderDisasm(container, signal) {
 	const address = state.address;
 	if (!address) return;
 	disasmPages = null;
-	disasmToolbar(container);
+	disasmToolbar(container, signal);
 	const content = $('disasm-content');
 	if (state.disasmMode === 'graph') {
 		const graph = list(await json('agj @ ' + address, signal))[0];
@@ -234,10 +230,12 @@ async function editDisasm(action, address) {
 	refreshAfterEdit();
 }
 
-function openDisasmMenu(event, address) {
-	showMenu(event, [
+function disasmActions(address) {
+	if (!address) return [];
+	return [
 		['Go to ' + address, () => seek(address, 'disasm')],
-		['Show in hex dump', () => seek(address, 'hex')],
+		copyAction('Copy address', address),
+		['Show in Hex Dump', () => seek(address, 'hex')],
 		['Decompile function', () => seek(address, 'decompiler')],
 		['Show cross-references', () => showXrefs(address)],
 		['Set flag or rename function', () => editDisasm('rename', address)],
@@ -246,7 +244,12 @@ function openDisasmMenu(event, address) {
 		['Remove function', () => editDisasm('undefine', address)],
 		['Function details', () => showFunction(address)],
 		['Analyze binary', analyzeSession]
-	]);
+	];
+}
+
+async function inspectDisassembly(address, show) {
+	await seek(address, 'disasm');
+	if (state.view === 'disasm' && state.address === address && $('disasm-content')) await show(address);
 }
 
 function showDisasmDetails(title, body) {

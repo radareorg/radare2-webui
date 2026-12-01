@@ -61,7 +61,9 @@ function drawEntropy(container, samples) {
 		+ '<text x="958" y="240" text-anchor="end">' + hex(samples.at(-1).addr) + '</text></svg>';
 	const rectangles = [...container.querySelectorAll('rect[data-address]')];
 	if (rectangles.length) rectangles[0].setAttribute('tabindex', '0');
-	container.querySelector('svg').onkeydown = event => {
+	const chart = container.querySelector('svg');
+	bindRowMenu(chart, 'rect[data-address]', row => addressActions(row.dataset.address));
+	chart.onkeydown = event => {
 		const i = rectangles.indexOf(event.target);
 		if (i < 0) return;
 		if (event.key === 'Enter' || event.key === ' ') run(() => seek(event.target.dataset.address, 'hex'));

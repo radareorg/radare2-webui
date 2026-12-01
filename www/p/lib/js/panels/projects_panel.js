@@ -149,13 +149,12 @@ async function renderProjects(container, signal) {
 			}
 		});
 	};
-	$('projects-list').onclick = event => {
-		const button = event.target.closest('[data-action]');
-		if (!button) return;
-		const card = button.closest('[data-project]');
+	const cards = $('projects-list');
+	function actionFor(card, action) {
 		const project = entries[Number(card.dataset.project)];
-		const action = button.dataset.action;
-		run(async () => {
+		return async () => {
+			const button = card.querySelector('[data-action=' + action + ']');
+			if (button.disabled) return;
 			if (action === 'info') {
 				const pre = card.querySelector('pre');
 				if (pre.hidden) pre.textContent = (await command('prj info "' + r2Path(project.path) + '"', signal)).trim() || 'Project information unavailable.';
@@ -163,6 +162,22 @@ async function renderProjects(container, signal) {
 				return;
 			}
 			await loadProject(project, action, button);
-		});
+		};
+	}
+	cards.onclick = event => {
+		const button = event.target.closest('[data-action]');
+		if (button) run(actionFor(button.closest('[data-project]'), button.dataset.action));
 	};
+	bindRowMenu(cards, '[data-project]', card => {
+		const project = entries[Number(card.dataset.project)];
+		return [
+			['Open project', actionFor(card, 'open')],
+			...(!project.legacy ? [
+				['Merge project', actionFor(card, 'load')],
+				['Project information', actionFor(card, 'info')],
+				copyAction('Copy project path', project.path)
+			] : []),
+			copyAction('Copy project name', project.name)
+		];
+	});
 }

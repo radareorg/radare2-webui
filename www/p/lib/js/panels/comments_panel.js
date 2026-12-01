@@ -15,4 +15,17 @@ async function renderComments(container, signal) {
 	]);
 	container.innerHTML = rows.length ? table(['Address', 'Comment'], rows)
 		: message('No comments. Add a comment from Disassembler → Actions.');
+	bindRowMenu(container.querySelector('table') || container.firstElementChild, 'tbody tr', row => {
+		const address = row.querySelector('[data-address]')?.dataset.address;
+		return [
+			copyAction('Copy comment', row.cells[1].textContent),
+			...addressActions(address),
+			...(address ? [
+				['Edit comment', () => editComment(address)],
+				['Remove comment', () => {
+					if (confirm('Remove the comment at ' + address + '?')) return saveComment(address, '');
+				}]
+			] : [])
+		];
+	});
 }

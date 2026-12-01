@@ -33,19 +33,18 @@ function selectView(id, focus = false) {
 			if (focus) tab.focus();
 		}
 	}
-	renderView();
+	return renderView();
 }
 
 function renderView() {
 	controller?.abort();
 	controller = new AbortController();
 	const { signal } = controller;
-	center.oncontextmenu = null;
 	closeMenu();
 	center.scrollTo(0, 0);
 	center.innerHTML = message('Loading…');
 	center.setAttribute('aria-busy', 'true');
-	views.get(state.view)[1](center, signal).catch(error => {
+	return views.get(state.view)[1](center, signal).catch(error => {
 		if (!signal.aborted) {
 			center.innerHTML = message(error.message);
 			report(error);
@@ -116,7 +115,7 @@ async function seek(expression, view = state.view, index, keepView = false) {
 	recordAddress(address, index);
 	setStatus('');
 	if (keepView && state.view === view) highlightAddress(false);
-	else selectView(view);
+	else return selectView(view);
 }
 
 function historyMove(delta) {
@@ -135,15 +134,33 @@ const sidebars = [
 ];
 const sidebarPage = 150;
 
+function sidebarActions(id, entry) {
+	const { name, address, physical } = entry;
+	const items = [];
+	if (id === 'functions' && address) {
+		items.push(['Rename function', () => renameFunction({ name, addr: address })],
+			['Decompile function', () => seek(address, 'decompiler')],
+			['Function details', () => inspectDisassembly(address, showFunction)]);
+	}
+	if (id === 'flags' && address && analysisName.test(name)) items.push(['Rename flag', () => renameFlag(name, address)]);
+	items.push(...addressActions(address));
+	if (name && name !== address) items.push(copyAction('Copy name', name));
+	if (physical && physical !== address) items.push(copyAction('Copy file offset', physical));
+	if (address && id !== 'sections') items.push(['Show cross-references', () => inspectDisassembly(address, showXrefs)]);
+	return items;
+}
+
 function sidebarRows(detail, entries, filter, page) {
 	const query = filter.trim().toLowerCase();
 	const matches = query ? entries.filter(entry => entry.search.includes(query)) : entries;
 	const start = Math.min(page * sidebarPage, Math.max(0, Math.ceil(matches.length / sidebarPage) - 1) * sidebarPage);
-	detail.querySelector('.sidebar-rows').innerHTML = matches.slice(start, start + sidebarPage).map(entry => {
+	const rows = detail.querySelector('.sidebar-rows');
+	const visible = matches.slice(start, start + sidebarPage);
+	rows.innerHTML = visible.map((entry, index) => {
 		const title = [entry.name, entry.address, entry.description].filter(Boolean).join(' · ');
-		if (!entry.address) return `<div class="muted wrap" title="${esc(title)}">${esc(entry.name)}</div>`;
+		if (!entry.address) return `<div data-sidebar-row="${index}" tabindex="0" class="muted wrap" title="${esc(title)}">${esc(entry.name)}</div>`;
 		const view = detail.id === 'sections' && !entry.description?.includes('x') ? 'hex' : 'disasm';
-		return addressButton(entry.address, entry.name, view, title);
+		return `<div data-sidebar-row="${index}">${addressButton(entry.address, entry.name, view, title)}</div>`;
 	}).join('') || '<p class="muted">' + (query ? 'No matching entries'
 		: detail.id === 'functions' ? 'No functions yet.' : 'No entries') + '</p>';
 	if (!query && !entries.length && detail.id === 'functions') {
@@ -159,6 +176,7 @@ function sidebarRows(detail, entries, filter, page) {
 	pager.querySelector('[data-page="-1"]').disabled = start === 0;
 	pager.querySelector('[data-page="1"]').disabled = start + sidebarPage >= matches.length;
 	updateSidebarHighlight();
+	return visible;
 }
 
 async function loadSidebar(config) {
@@ -172,7 +190,7 @@ async function loadSidebar(config) {
 		const entries = list(payload).filter(row => row && include(row)).map(row => {
 			const [raw, name, description] = map(row);
 			const address = hex(raw);
-			return { address, name: name ?? address, description,
+			return { address, name: name ?? address, description, physical: hex(row.paddr),
 				search: [name, address, description].join(' ').toLowerCase(), order: address ? BigInt(address) : -1n };
 		}).sort((a, b) => compareAddress(a.order, b.order));
 		detail.querySelector('.count').textContent = entries.length;
@@ -180,9 +198,12 @@ async function loadSidebar(config) {
 		body.innerHTML = '<input type="search" aria-label="Filter entries" placeholder="Filter entries">'
 			+ '<div class="sidebar-rows"></div><div class="sidebar-pager panel-bar"><button type="button" data-page="-1">‹</button><span></span><button type="button" data-page="1">›</button></div>';
 		const filter = body.querySelector('input');
+		let visible;
+		bindRowMenu(body.querySelector('.sidebar-rows'), '[data-sidebar-row]', row =>
+			sidebarActions(id, visible[Number(row.dataset.sidebarRow)]));
 		filter.value = previousFilter;
 		let page = 0;
-		const update = () => sidebarRows(detail, entries, filter.value, page);
+		const update = () => { visible = sidebarRows(detail, entries, filter.value, page); };
 		filter.oninput = () => { page = 0; update(); };
 		body.querySelectorAll('[data-page]').forEach(button => {
 			button.onclick = () => { page += Number(button.dataset.page); update(); };
@@ -317,6 +338,15 @@ function bindWorkspace() {
 	}
 	$('notes').ontoggle = () => { if ($('notes').open) run(loadNotes); };
 	$('save-notes').onclick = () => run(saveNotes);
+	bindRowMenu($('information'), 'dd', row => [copyAction('Copy value', row.textContent)]);
+	bindRowMenu($('history'), '[data-history]', row => {
+		const index = Number(row.dataset.history);
+		const address = state.history[index];
+		return address ? [
+			['Go to this history entry', () => seek(address, state.view, index)],
+			...addressActions(address)
+		] : [];
+	});
 	$('seek-form').onsubmit = event => {
 		event.preventDefault();
 		run(() => seek($('address').value, ['hex', 'decompiler'].includes(state.view) ? state.view : 'disasm'));
@@ -374,6 +404,13 @@ function bindConsole() {
 	$('console-toggle').onclick = () => setConsole($('console_panel').hidden);
 	$('close-console').onclick = () => setConsole(false);
 	$('clear-console').onclick = () => { $('cmd_output').textContent = ''; };
+	bindRowMenu($('cmd_output'), '#cmd_output', output => {
+		const items = [];
+		const selection = window.getSelection();
+		if (output.contains(selection?.anchorNode) && String(selection)) items.push(copyAction('Copy selection', selection));
+		if (output.textContent) items.push(copyAction('Copy output', output.textContent), ['Clear output', () => $('clear-console').click()]);
+		return items;
+	});
 	$('command').onkeydown = event => {
 		if (!['ArrowUp', 'ArrowDown'].includes(event.key)) return;
 		event.preventDefault();

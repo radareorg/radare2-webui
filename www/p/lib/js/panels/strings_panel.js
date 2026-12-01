@@ -42,5 +42,9 @@ async function renderStrings(container, signal) {
 	$('strings-prev').onclick = () => { page--; display(); };
 	$('strings-next').onclick = () => { page++; display(); };
 	$('strings-scope').onchange = () => run(load);
+	bindRowMenu($('strings-result'), 'tbody tr', row => [
+		copyAction('Copy string', row.cells[3].textContent),
+		...addressActions(row.querySelector('[data-address]')?.dataset.address)
+	]);
 	await load();
 }

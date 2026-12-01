@@ -7,6 +7,7 @@ const common = readFileSync(new URL('../lib/js/panels/common.js', import.meta.ur
 const comments = readFileSync(new URL('../lib/js/panels/comments_panel.js', import.meta.url), 'utf8');
 const settings = readFileSync(new URL('../lib/js/panels/settings_panel.js', import.meta.url), 'utf8');
 const decompiler = readFileSync(new URL('../lib/js/panels/decompiler_panel.js', import.meta.url), 'utf8');
+const decompilerColors = readFileSync(new URL('../lib/js/panels/decompiler_colors.js', import.meta.url), 'utf8');
 const structs = readFileSync(new URL('../lib/js/panels/structs.js', import.meta.url), 'utf8');
 const scrolling = readFileSync(new URL('../lib/js/panels/scroll.js', import.meta.url), 'utf8');
 
@@ -49,9 +50,33 @@ test('syntax colors preserve contrast without setting interface colors', () => {
 test('decompiler annotations use byte offsets and escape returned code', () => {
 	const code = 'café <x>';
 	const data = { code, annotations: [{ start: 6, end: 9, type: 'offset', offset: '18446744073709551600' }] };
-	const html = evaluate('decompilerText(data)', { data }, [common, decompiler]);
+	const html = evaluate('decompilerText(data)', { data }, [common, decompilerColors, decompiler]);
 	assert.match(html, /data-line-address="0xfffffffffffffff0"/);
 	assert.match(html, /café <span [^>]+data-address="0xfffffffffffffff0"[^>]+>&lt;x&gt;<\/span>/);
+});
+
+test('native syntax annotations color source within clickable address ranges', () => {
+	const data = { code: 'é <type>\nreturn 1', annotations: [
+		{ start: 3, end: 9, type: 'syntax_highlight', syntax_highlight: 'datatype' },
+		{ start: 3, end: 18, type: 'offset', offset: '0x4100' },
+		{ start: 10, end: 16, type: 'syntax_highlight', syntax_highlight: 'keyword' }
+	] };
+	const html = evaluate('decompilerText(data)', { data }, [common, decompilerColors, decompiler]);
+	assert.equal((html.match(/data-line-address="0x4100"/g) || []).length, 2);
+	assert.match(html, /var\(--syntax-var-type, var\(--text\)\)">&lt;type&gt;<\/span>/);
+	assert.match(html, /var\(--syntax-pop, var\(--text\)\)">return<\/span>/);
+});
+
+test('native terminal colors map to the active palette at UTF-8 byte offsets', () => {
+	const output = 'é \x1b[38;2;12;34;56m1\x1b[39m + \x1b[38;5;196m2\x1b[0m';
+	const result = evaluate('colorizedCode(output, { num:[12,34,56] }, color => color)', {
+		output, matchMedia: () => ({ addEventListener() {} })
+	}, [common, settings, decompilerColors]);
+	assert.equal(result.code, 'é 1 + 2');
+	assert.equal(result.styles[0].start, 3);
+	assert.equal(result.styles[0].end, 4);
+	assert.equal(result.styles[0].color, 'var(--syntax-num, var(--text))');
+	assert.equal(result.styles[1].color, '#ff0000');
 });
 
 test('struct overlays preserve backend offsets, nested ranges and byte order', () => {

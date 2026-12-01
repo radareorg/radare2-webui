@@ -59,8 +59,10 @@ controls adjust the layout and disassembly colors independently.
 Scroll in either direction in the Disassembler or Hex Dump to load neighboring
 data. In Hex Dump, use **Define struct** to enter a C declaration and **Map
 struct** to attach it to the selected bytes. Expand **Mapped structs** to inspect
-and navigate fields. The Decompiler context menu provides navigation, comment
-and rename actions, and controls for the address column and result cache.
+and navigate fields. Decompiler syntax colors follow the active radare2 palette.
+Right-click a code line or listing row for its actions, or press Shift+F10
+on a focused row control. The Functions menu can rename a function, copy its
+address, and open it in another view.
 
 # Uninstall
 

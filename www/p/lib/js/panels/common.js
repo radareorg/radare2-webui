@@ -9,12 +9,13 @@ const endpoint = new URL('../cmd', location.href);
 const jsonSource = JSON.parse('0', (_, value, context) => context?.source ?? value) === '0';
 let commandQueue = Promise.resolve();
 
-function command(text, signal) {
+function command(text, signal, { keepColors = false } = {}) {
 	const pending = commandQueue.then(async () => {
 		signal?.throwIfAborted();
 		const response = await fetch(endpoint, { method: 'POST', body: text, cache: 'no-store', signal });
 		if (!response.ok) throw new Error('radare2 returned HTTP ' + response.status);
-		return stripAnsi(await response.text());
+		const output = await response.text();
+		return keepColors ? output : stripAnsi(output);
 	});
 	commandQueue = pending.catch(() => {});
 	return pending;
@@ -151,6 +152,41 @@ function showMenu(event, entries) {
 function menuEvent(button) {
 	const rect = button.getBoundingClientRect();
 	return { preventDefault() {}, clientX: rect.left, clientY: rect.bottom, target: button };
+}
+
+function bindRowMenu(container, selector, actions, signal) {
+	function open(event, keyboard = false) {
+		const row = event.target.closest(selector);
+		if (!row || !container.contains(row)) return;
+		const context = keyboard ? menuEvent(event.target) : event;
+		const items = actions(row, context);
+		if (!items.length) return;
+		event.preventDefault();
+		event.stopPropagation();
+		showMenu(context, items);
+	}
+	container.addEventListener('contextmenu', event => {
+		if (!event.shiftKey) open(event);
+	}, { signal });
+	container.addEventListener('keydown', event => {
+		if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) open(event, true);
+	}, { signal });
+}
+
+function copyAction(label, value) {
+	const text = String(value);
+	return [label, async () => {
+		await copyText(text);
+		setStatus(label.replace(/^Copy /, 'Copied '));
+	}];
+}
+
+function addressActions(address) {
+	return address ? [
+		copyAction('Copy address', address),
+		['Show in disassembler', () => seek(address, 'disasm')],
+		['Show in Hex Dump', () => seek(address, 'hex')]
+	] : [];
 }
 
 async function copyText(text) {
