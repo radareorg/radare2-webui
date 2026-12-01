@@ -6,10 +6,6 @@
   "bugs": {
     "url": "https://github.com/radare/radare2-webui"
   },
-  "dependencies": {
-    "gulp-util": "^3.0.8",
-    "source-map": "*"
-  },
   "description": "Tiles UI for radare2",
   "homepage": "https://radare.org",
   "license": "MIT",
@@ -31,14 +27,10 @@
   },
   "version": "0.10.2",
   "devDependencies": {
-    "gulp": "^5.0.0",
+    "gulp": "^5.0.1",
     "gulp-clean-css": "^4.3.0",
     "gulp-concat": "^2.6.1",
-    "gulp-gzip": "^1.4.0",
-    "gulp-util": "*",
-    "gulp-replace": "^1.0.0",
-    "gulp-tar": "^4.0.0",
     "gulp-uglify": "^3.0.2",
-    "semistandard": "*"
+    "semistandard": "^17.0.0"
   }
 }
