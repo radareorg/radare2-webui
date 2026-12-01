@@ -229,3 +229,6 @@ dialog form > label { display: grid; gap: 5px; }
 .hex-types li { margin-block: 4px; }
 .hex-field { border-inline-start: 4px solid var(--field-color); }
 .hex-field-value { color: var(--text); font-family: var(--mono); white-space: pre-wrap; }
+.entropy-legend { display: flex; flex-wrap: wrap; gap: 5px 12px; color: var(--muted); }
+.entropy-legend span { display: inline-flex; gap: 5px; align-items: center; }
+.entropy-legend i { width: 10px; height: 10px; border-radius: 2px; }

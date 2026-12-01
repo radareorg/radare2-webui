@@ -64,6 +64,10 @@ Right-click a code line or listing row for its actions, or press Shift+F10
 on a focused row control. The Functions menu can rename a function, copy its
 address, and open it in another view.
 
+The Entropy tab’s **Algorithm** selector switches between radare2’s `p=` views.
+Choose a mapped region for block metrics, or use **Filesystem allocation** with
+the current filesystem mount.
+
 # Uninstall
 
 To uninstall an UI, you can use this command.

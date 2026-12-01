@@ -10,6 +10,7 @@ const decompiler = readFileSync(new URL('../lib/js/panels/decompiler_panel.js', 
 const decompilerColors = readFileSync(new URL('../lib/js/panels/decompiler_colors.js', import.meta.url), 'utf8');
 const structs = readFileSync(new URL('../lib/js/panels/structs.js', import.meta.url), 'utf8');
 const scrolling = readFileSync(new URL('../lib/js/panels/scroll.js', import.meta.url), 'utf8');
+const entropy = readFileSync(new URL('../lib/js/panels/entropy_panel.js', import.meta.url), 'utf8');
 
 function evaluate(code, values = {}, sources = [common]) {
 	const context = vm.createContext({ URL, TextEncoder, TextDecoder, btoa, atob,
@@ -129,6 +130,30 @@ test('scrolling preserves the viewport anchor while adding and evicting pages', 
 test('comments decode escaped UTF-8 while preserving literal backslashes', () => {
 	const comment = String.raw`caf\xc3\xa9\npath\\x41`;
 	assert.equal(evaluate('commentText(comment)', { comment }, [common, comments]), 'café\npath\\x41');
+});
+
+test('block charts request the selected algorithm and explicit region bounds', async () => {
+	const requests = [];
+	const fetch = async (_, { body }) => {
+		requests.push(body);
+		const payload = '{"blocksize":1,"jumps":[{"addr":18446744073709486080,"value":3},{"addr":0,"value":7}]}';
+		return { ok: true, text: async () => payload };
+	};
+	const result = await evaluate("sampleAlgorithm('j', { start: 0xffffffffffff0000n, end: 0xffffffffffff0040n, mapped: true })",
+		{ fetch }, [common, entropy]);
+	assert.deepEqual(requests, ['p=jj 64 64 @ 0xffffffffffff0000 @e:zoom.in=io.map,zoom.from=0xffffffffffff0000,zoom.to=0xffffffffffff0040']);
+	assert.equal(result.samples.length, 1);
+	assert.equal(result.samples[0].value, 3);
+	assert.equal(result.status, '1 byte per bar');
+});
+
+test('raw byte and signed word charts decode their native text output', () => {
+	const bytes = evaluate("readBarText('0x100000000 000 00ff |####', false)", {}, [common, entropy]);
+	const words = evaluate("readBarText('0x100000002 -128 49% [###] -256', true)", {}, [common, entropy]);
+	assert.equal(bytes[0].addr, '0x100000000');
+	assert.equal(bytes[0].value, 255);
+	assert.equal(words[0].addr, '0x100000002');
+	assert.equal(words[0].value, -128);
 });
 
 test('command requests are ordered and canceled reads do not reach the server', async () => {
