@@ -107,26 +107,24 @@
 		var filename = "";
 		var layout = "";
 		var project = "";
-		var fortune = "";
-
-		$("#fortune").on ('click', function() {
+		function updateFortune() {
 			r2.cmd("fortune", function(x) {
-				$("#fortune").html("<q><i>" + x + "</i></q>");
+				$("#fortune").empty().append($("<q>").append($("<i>").text(x)));
 			});
-		});
+		}
+		$("#fortune").on('click', updateFortune);
 		$(document).ready( function() {
 			function updateProjectList() {
 				window.location.assign("/");
 			}
-				r2.cmdj("Plj", function(x) {
-					var html = "<ul>";
-					for (var i in x) {
-						var filename = x[i].trim();
-						html += "<li class='layout_value' id='" + filename + "'>" + filename + "</li>";
-					}
-					html += "</ul>";
-					$("#recent").html(html);
-				});
+			r2.cmdj("Plj", function(x) {
+				var recent = $("<ul>");
+				for (var i in x) {
+					var name = x[i].trim();
+					$("<li>").addClass('layout_value').data('project', name).text(name).appendTo(recent);
+				}
+				$("#recent").empty().append(recent);
+			});
 
 			r2.cmd("e http.ui", function(x) {
 			  layout = x.trim();
@@ -134,37 +132,29 @@
 			});
 
 			r2.cmdj("oj", function(x) {
-				if(x) {
-				  if(x[0].uri.indexOf("malloc://") !== -1) {
-					$("#openfile").html('<input type="file" id="filename" name="filename">');
-				  } else {
-				  	$("#openfile").html(x[0].uri);
-				  	filename = x[0].uri;
-				  }
+				if(x && x.length) {
+					if(x[0].uri.indexOf("malloc://") !== -1) {
+						$("#openfile").html('<input type="file" id="filename" name="filename">');
+					} else {
+						$("#openfile").text(x[0].uri);
+						filename = x[0].uri;
+					}
 				}
 			});
 			r2.cmd ("Po", function(x) {
-				$("#openproject").html (x);
+				$("#openproject").text(x);
 			});
 
-			r2.cmd("fortune", function(x) {
-				$("#fortune").html("<q><i>" + x + "</i></q>");
-			});
+			updateFortune();
 
 			$('#filename').on('change', function(){
 				filename = $('#filename').val();
 			});
 
-			$('.layout_value').on('click', function(){
+			$('#content').on('click', '.layout_value', function(){
 				$('.highlight').removeClass('highlight');
-				project = this.id;
-				$("#" + project).addClass('highlight');
-				switch (project) {
-				case "openfile":
-				case "openproject":
-					project = "";
-					break;
-				}
+				$(this).addClass('highlight');
+				project = $(this).data('project') || "";
 			});
 
 			$('#dropdown').on('change', function(){
