@@ -38,19 +38,18 @@ function setStatusbarBody() {
 	}
 	switch (statusTab) {
 	case Tab.LOGS:
-		var parser = new DOMParser();
-		var doc = document.createElement('div');
+		doc = document.createElement('div');
 		doc.id = 'tab_logs';
-		var msg = statusLog.join('<br />');
-		doc.appendChild (parser.parseFromString(msg, 'text/xml').documentElement);
-		var statusbar = document.getElementById('statusbar_body');
-		try {
-			statusbar.parentNode.insertBefore (doc, statusbar);
-		} catch (e ){
-		//	statusbar.appendChild(doc);
+		for (const message of statusLog) {
+			if (doc.hasChildNodes()) {
+				doc.appendChild(document.createElement('br'));
+			}
+			doc.appendChild(document.createTextNode(message));
 		}
-		console.log(statusbar);
-		// return doc; //break;
+		var statusbar = document.getElementById('statusbar');
+		if (statusbar) {
+			statusbar.parentNode.insertBefore(doc, statusbar);
+		}
 		return;
 	case Tab.CONSOLE:
 		var doc = document.createElement('div');
@@ -81,14 +80,14 @@ function statusMessage(x, t) {
 		statusLog.push(x);
 	}
 	if (statusMode === Mode.LINE) {
-		statusbar.innerHTML = x;
+		statusbar.textContent = x || '\u00a0';
 		if (statusTimeout !== null) {
 			clearTimeout(statusTimeout);
 			statusTimeout = null;
 		}
 		if (typeof t !== 'undefined') {
 			statusTimeout = setTimeout(function() {
-				statusMessage('&nbsp;');
+				statusMessage('');
 			}, t * 1000);
 		}
 	} else {
